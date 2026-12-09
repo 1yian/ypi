@@ -50,7 +50,12 @@ const BUNDLED_PACKAGES: readonly BundledExtension[] = [
   },
 ];
 
-const CORE_EXTENSIONS: readonly string[] = ["src/optchat.ts", "src/tui.ts", "src/calm.ts"];
+const CORE_EXTENSIONS: readonly string[] = [
+  "src/generation-timeout.ts",
+  "src/optchat.ts",
+  "src/tui.ts",
+  "src/calm.ts",
+];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
