@@ -13,7 +13,7 @@ import { createProfile, holdProfile, instructions, isWindows, lastProfile, listP
 import { allowSearch, CONTINUITY, IMPORT_GUIDANCE, MASTER, MASTER_NO_SUBAGENTS, modelsHint, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC, VIEW_DOC_NO_SUBAGENTS } from './prompts.ts';
 import { anthropicRequest, cachePayload, record } from './cache.ts';
 import { saveImages } from './images.ts';
-import { asUser, boundedMessage, atWork, branchMemoryEntries, buildContext, chars, logMessage, previousExchange, refreshedRun, refreshBudget, refreshFraction, refreshPoint, reportReceipt, REPORT_RECEIPT, REPORT_TYPE, RUN_BOUNDARY, textContent, typedText } from './transcript.ts';
+import { asUser, boundedMessage, atWork, branchMemoryEntries, buildContext, chars, logMessage, messageChars, previousExchange, refreshedRun, refreshBudget, refreshFraction, refreshPoint, reportReceipt, REPORT_RECEIPT, REPORT_TYPE, RUN_BOUNDARY, textContent, typedText } from './transcript.ts';
 import { registerReportRenderer, type ReportDetails } from './report-message.ts';
 import { memoryTools, result, searchTool } from './tools.ts';
 import { Children, loadedBuiltins, modelsTool, refreshContextFiles, TASKS } from './agents.ts';
@@ -114,6 +114,9 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
   let runStarted = false;
   let settledAt: number | undefined;
   let sessionBase = 0;
+  let contextTokens: number | undefined;
+  let providerContextTokens: number | undefined;
+  let trailingContextChars = 0;
   let fault: string | undefined;
   /** Reports not yet in memory. `count`: how many subagent reports the text joins. `batch`: held while the rest of that spawn runs, not sent yet.
    * `steered`: last sent into a running turn, where Esc or a dequeue can clear it from Pi's queue unseen. */
@@ -209,8 +212,20 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
     reports = [...reports.filter(r => r.batch !== batch), ...texts.length ? [{ text: texts.join('\n\n'), count: texts.length, batch }] : []];
     saveReports();
   };
+  const emitContext = (tokens: number | undefined) => {
+    contextTokens = tokens;
+    pi.events.emit('ypi:optchat-context', { tokens: tokens ?? null });
+  };
+  const estimateIdleContextTokens = (a: Active, ctx: ExtensionContext): number => {
+    if (a.memory.root.length === 0) return 0;
+    const sysPrompt = prompt || ctx.getSystemPrompt();
+    return Math.ceil((a.memory.render().length + sysPrompt.length) / 4);
+  };
   const stop = async () => {
     pi.events.emit('ypi:optchat-active', { active: false });
+    providerContextTokens = undefined;
+    trailingContextChars = 0;
+    emitContext(undefined);
     remote?.close(); remote = undefined; joined?.close(); joined = undefined;
     inspectorController?.abort(); unmountNavigation?.(); unmountNavigation = undefined;
     stopping = true; importController?.abort(); await importTask?.catch(() => {});
@@ -224,7 +239,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
       await old.memory.close(); await checkpoints;
     } finally {
       await old.memory.close(); await old.unlock(); active = undefined;
-      run = []; capped = 0; previous = []; logged = 0; keep = 0; view = undefined; runStarted = false; settledAt = undefined; sessionBase = 0; receipts.clear(); prompt = ''; idle = () => true;
+      run = []; capped = 0; previous = []; logged = 0; keep = 0; view = undefined; runStarted = false; settledAt = undefined; sessionBase = 0; providerContextTokens = undefined; trailingContextChars = 0; contextTokens = undefined; receipts.clear(); prompt = ''; idle = () => true;
       untitle?.(); untitle = undefined; title.clear(); working = false;
     }
   };
@@ -271,7 +286,10 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
       if (connectedWindowsEnabled) atomicWrite(pending, JSON.stringify(reports));
       rememberProfile(name);
       active = { name, dir, config, memory, inbox, children, usage, unlock }; fault = undefined; idle = () => ctx.isIdle();
+      providerContextTokens = undefined;
+      trailingContextChars = 0;
       pi.events.emit('ypi:optchat-active', { active: true });
+      emitContext(estimateIdleContextTokens(active, ctx));
       if (subagentsEnabled && children && ctx.mode === 'tui') unmountNavigation = mountNavigation(ctx, children, memory, shortcut, page => { void inspect(ctx, page); });
       // A one-shot run (`pi -p`, JSON) exits after its own prompt, which would end every conversation connected to it.
       if (connectedWindowsEnabled && children && ctx.mode !== 'print' && ctx.mode !== 'json') closeWindows = await serveWindows(dir, children, () => !stopping && !importing && !pendingImport(dir), deliverReport);
@@ -310,6 +328,8 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
     previous = [];
     receipts.clear();
     settledAt = undefined;
+    providerContextTokens = undefined;
+    trailingContextChars = 0;
     a.inbox.clear();
     const branch = ctx.sessionManager.getBranch();
     const branchEntries = branchMemoryEntries(branch, capabilities.transientCustomTypes);
@@ -336,6 +356,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
     checkpoints = checkpoints.then(() => checkpoint(dir)).catch(error => ctx.ui.notify(`Local checkpoint failed: ${errorText(error)}`, 'error'));
     await checkpoints;
     status(ctx);
+    emitContext(estimateIdleContextTokens(a, ctx));
   };
 
   pi.on('session_start', async (event, ctx) => {
@@ -505,7 +526,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
     const fold = effectiveFoldTokens(ctx);
     const limit = fold === undefined ? undefined : capabilities.foldAfterIdle?.(cachedModel(ctx));
     const cold = limit !== undefined && cacheIdleMs(ctx) >= limit;
-    if (fold === undefined || view === undefined || cold || (view.length + chars(run) + capped) / 4 >= fold) { run = []; capped = 0; logged = 0; view = undefined; }
+    if (fold === undefined || view === undefined || cold || (view.length + chars(run) + capped) / 4 >= fold) { run = []; capped = 0; logged = 0; view = undefined; providerContextTokens = undefined; trailingContextChars = 0; }
     const config = active?.config;
     previous = fold === undefined ? config?.previousExchange ? previousExchange(ctx.sessionManager.getBranch(), config.previousExchangeKB * 1000) : [] : [];
     pi.appendEntry(RUN_BOUNDARY, { state: 'start' });
@@ -566,6 +587,23 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
     }
     run.push(message);
     if (bounded !== event.message) capped += Math.max(0, chars([event.message]) - chars([bounded]));
+    const raw = event.message;
+    if (raw.role === 'assistant') {
+      if (raw.stopReason !== 'error' && raw.stopReason !== 'aborted') {
+        const u = raw.usage;
+        const total = u.totalTokens || (u.input + u.output + u.cacheRead + u.cacheWrite);
+        if (total > 0) {
+          providerContextTokens = total;
+          trailingContextChars = 0;
+          emitContext(total);
+        }
+      }
+    } else {
+      trailingContextChars += messageChars(message);
+      if (providerContextTokens !== undefined) {
+        emitContext(providerContextTokens + Math.ceil(trailingContextChars / 4));
+      }
+    }
     if (view !== undefined) {
       try { flush(); } catch (error) { ctx.abort(); fault = errorText(error); ctx.ui.notify(fault, 'error'); }
     }
@@ -577,6 +615,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
       const a = required();
       if (importing || pendingImport(a.dir)) throw new Error('Profile is unavailable while importing.');
       if (fault) throw new Error(fault);
+      let viewRebuilt = false;
       if (view === undefined) {
         // A misconfigured summarizer retries forever, so say why instead of spinning silently.
         let shown: string | undefined;
@@ -590,6 +629,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
         pi.events.emit('ypi:optchat-compacting', { active: true });
         try { await a.memory.settle(ctx.signal); } finally { unsubscribe(); ctx.ui.setWorkingMessage(); pi.events.emit('ypi:optchat-compacting', { active: false }); }
         view = a.memory.render(); // Capture old history before logging the new input.
+        viewRebuilt = true;
         flush();
       }
       // Extensions that run after ours (Pi's built-in MCP adds <mcp_servers>) still change the prompt; send what Pi has now.
@@ -608,11 +648,19 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
         ctx.ui.setWorkingMessage(`OptChat: moving this turn's ${detail} tokens into memory…`);
         pi.events.emit('ypi:optchat-compacting', { active: true, detail });
         try { flush(); await a.memory.settle(ctx.signal); } finally { ctx.ui.setWorkingMessage(); pi.events.emit('ypi:optchat-compacting', { active: false }); }
-        view = a.memory.render(); keep = cut;
+        view = a.memory.render(); keep = cut; viewRebuilt = true;
         ctx.ui.notify(`OptChat moved ${detail} tokens of this turn into memory (${((Date.now() - began) / 1000).toFixed(1)}s).`, 'info');
       }
       // Built on every call, unlike the view, so it is never out of date; it goes last, after everything cached.
-      return { messages: buildContext(event.messages, refreshedRun(run, keep, TURN_REFRESHED), view, promptFor(prompt, a.config, viewDoc), previous, subagentsEnabled && a.children ? atWork(a.children.working) : undefined) };
+      const messages = buildContext(event.messages, refreshedRun(run, keep, TURN_REFRESHED), view, promptFor(prompt, a.config, viewDoc), previous, subagentsEnabled && a.children ? atWork(a.children.working) : undefined);
+      if (viewRebuilt || providerContextTokens === undefined) {
+        providerContextTokens = undefined;
+        trailingContextChars = 0;
+        emitContext(Math.ceil(chars(messages) / 4));
+      } else {
+        emitContext(providerContextTokens + Math.ceil(trailingContextChars / 4));
+      }
+      return { messages };
     } catch (error) {
       // Pi catches extension errors. Explicitly abort so it cannot fall back to old context.
       ctx.abort();
@@ -640,7 +688,10 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
       keep = 0;
       view = undefined;
       settledAt = Date.now();
+      providerContextTokens = undefined;
+      trailingContextChars = 0;
       status(ctx);
+      emitContext(estimateIdleContextTokens(a, ctx));
       const elapsed = ((Date.now() - began) / 1000).toFixed(1);
       const modelLabel = `${a.config.compactor.provider}/${a.config.compactor.model}`;
       if (foldedTokens > 0) {
@@ -733,6 +784,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
       inspectorController = controller;
       const signal = inspectorController.signal;
       const action = await showInspector(ctx, { profile: a.name, session: ctx.sessionManager.getSessionId(), children: a.children, usage: a.usage, memory: a.memory, page, signal,
+        context: () => contextTokens,
         refreshUsage: () => { collectUsage(ctx); try { a.children?.collectUsage(); } catch (error) { ctx.ui.notify(`Could not save child usage: ${errorText(error)}`, 'error'); } },
       });
       if (signal.aborted) return;

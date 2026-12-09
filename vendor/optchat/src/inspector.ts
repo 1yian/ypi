@@ -232,12 +232,12 @@ let showing = false;
 /** True while the panel is on screen; cleared before Pi restores the editor so the agent bar returns in the same frame. */
 export const inspectorShowing = () => showing;
 /** Takes the editor's place, like Pi's own selectors; Pi restores the editor and its draft on close. */
-export function showInspector(ctx: ExtensionContext, options: Omit<Options, 'rows' | 'redraw' | 'done' | 'color' | 'context'>) {
+export function showInspector(ctx: ExtensionContext, options: Omit<Options, 'rows' | 'redraw' | 'done' | 'color' | 'context'> & { context?: Options['context'] }) {
   return ctx.ui.custom<InspectorAction | undefined>((tui, theme, _keys, done) => {
     showing = true;
     return new Inspector({ ...options,
       rows: () => tui.terminal.rows, redraw: () => tui.requestRender(), done: action => { showing = false; done(action); },
-      color: (tone, text) => theme.fg(tone, text), context: () => ctx.getContextUsage()?.tokens,
+      color: (tone, text) => theme.fg(tone, text), context: options.context ?? (() => ctx.getContextUsage()?.tokens),
     });
   });
 }

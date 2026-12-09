@@ -101,6 +101,7 @@ type PendingInterruptAction =
   | { readonly kind: "continue" };
 
 const FAST_MODE_KEY = "codex-fast-mode";
+const OPTCHAT_CONTEXT_EVENT = "ypi:optchat-context";
 const TIERS_KEY = "pi-tiers";
 const TOKENS_PER_SECOND_KEY = "tokens-per-second";
 const HIDDEN_STATUS_KEYS = new Set([TOKENS_PER_SECOND_KEY, FAST_MODE_KEY, TIERS_KEY]);
@@ -235,6 +236,36 @@ function contextBar(theme: Theme, percent: number | null, color: ForegroundToken
     (filled > 0 ? theme.fg(color, "━".repeat(filled)) : "") +
     (empty > 0 ? theme.fg("borderMuted", "─".repeat(empty)) : "")
   );
+}
+
+function parseOptchatContextEvent(data: unknown): { readonly tokens: number | null } | undefined {
+  if (!isRecord(data)) return undefined;
+  const raw = data["tokens"];
+  if (raw === null) return { tokens: null };
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+    return { tokens: Math.round(raw) };
+  }
+  return undefined;
+}
+
+function resolveContextUsage(
+  ctx: ExtensionContext,
+  optchatActive: boolean,
+  optchatContextTokens: number | undefined,
+): ReturnType<ExtensionContext["getContextUsage"]> {
+  const piUsage = ctx.getContextUsage();
+  if (!optchatActive || optchatContextTokens === undefined) {
+    return piUsage;
+  }
+  const contextWindow = piUsage?.contextWindow ?? ctx.model?.contextWindow;
+  if (contextWindow === undefined || contextWindow <= 0) {
+    return undefined;
+  }
+  return {
+    tokens: optchatContextTokens,
+    contextWindow,
+    percent: (optchatContextTokens / contextWindow) * 100,
+  };
 }
 
 function parseTierRoute(data: unknown): TierRoute | null {
@@ -729,6 +760,7 @@ export default function ypiTui(pi: ExtensionAPI): void {
   let stockExportRendering = false;
   let exportWindow = false;
   let optchatActive = false;
+  let optchatContextTokens: number | undefined;
   let animationTick = 0;
   let ticker: ReturnType<typeof setInterval> | undefined;
   let tickerIntervalMs = 0;
@@ -823,7 +855,20 @@ export default function ypiTui(pi: ExtensionAPI): void {
   pi.events.on("ypi:optchat-active", (data: unknown) => {
     if (isRecord(data) && typeof data["active"] === "boolean") {
       optchatActive = data["active"];
+      if (!optchatActive) {
+        optchatContextTokens = undefined;
+      }
+      invalidateStats?.();
+      requestFooterRender?.();
     }
+  });
+
+  pi.events.on(OPTCHAT_CONTEXT_EVENT, (data: unknown) => {
+    const parsed = parseOptchatContextEvent(data);
+    if (parsed === undefined) return;
+    optchatContextTokens = parsed.tokens ?? undefined;
+    invalidateStats?.();
+    requestFooterRender?.();
   });
 
   pi.events.on(OPTCHAT_COMPACTING_EVENT, (data: unknown) => {
@@ -1052,6 +1097,8 @@ export default function ypiTui(pi: ExtensionAPI): void {
           model?.provider,
           model?.id,
           model?.contextWindow,
+          optchatActive,
+          optchatContextTokens ?? null,
         ]);
         if (cache?.key === key) return cache;
         const totals: Totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
@@ -1067,7 +1114,12 @@ export default function ypiTui(pi: ExtensionAPI): void {
             addUsage(totals, parseUsage(entry["usage"]));
           }
         }
-        cache = { key, totals, usage: ctx.getContextUsage(), name: sm.getSessionName() };
+        cache = {
+          key,
+          totals,
+          usage: resolveContextUsage(ctx, optchatActive, optchatContextTokens),
+          name: sm.getSessionName(),
+        };
         return cache;
       };
 
