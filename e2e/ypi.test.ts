@@ -670,11 +670,39 @@ void test("Pi isolated extension loading hides all tool calls in calm mode, show
     assert.ok(!bodyIdle.includes("┃"), "editor rail must match thin ╭/╰ corners with │");
     assert.ok(bottomIdle.includes("╰"));
 
+    sessionManager.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: "finish the rewrite" }],
+      timestamp: 1,
+    });
+    sessionManager.appendMessage({
+      role: "assistant",
+      content: [],
+      api: "anthropic-messages",
+      provider: "anthropic",
+      model: "test-model",
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "aborted",
+      timestamp: 2,
+    });
+
     editorRaw.setText(".");
     editorRaw.handleInput("\r");
     assert.equal(editorRaw.getText(), "", "'.' shortcut clears editor");
-    assert.equal(sentMessages.length, 1, "'.' sends hidden continue message when idle");
+    assert.equal(
+      sentMessages.length,
+      1,
+      "'.' triggers continuation when last turn was interrupted",
+    );
     assert.equal(sentMessages[0]?.customType, "ypi-continue");
+    assert.equal(sentMessages[0]?.content, "", "'.' must not inject a system-notice prompt");
     assert.equal(sentMessages[0]?.display, false);
     assert.equal(sentMessages[0]?.triggerTurn, true);
 

@@ -1,8 +1,10 @@
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
   CustomEditor,
   type ExtensionAPI,
   type ExtensionContext,
   type KeybindingsManager,
+  type SessionEntry,
   type ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -88,13 +90,6 @@ interface YpiEditorCallbacks {
 }
 
 const CONTINUE_MESSAGE_TYPE = "ypi-continue";
-const MANUAL_CONTINUE_PROMPT = `<system-notice>
-Continue.
-
-MUST resume most recent intent; complete unfinished work.
-If interrupted mid-step: resume where stopped.
-NEVER pause to summarize progress, re-confirm plan, or ask whether to proceed; continue.
-</system-notice>`;
 
 type PendingInterruptAction =
   | { readonly kind: "user"; readonly text: string }
@@ -236,6 +231,64 @@ function contextBar(theme: Theme, percent: number | null, color: ForegroundToken
     (filled > 0 ? theme.fg(color, "━".repeat(filled)) : "") +
     (empty > 0 ? theme.fg("borderMuted", "─".repeat(empty)) : "")
   );
+}
+
+function isAbortedOrErrorAssistant(message: AgentMessage): boolean {
+  return (
+    message.role === "assistant" &&
+    (message.stopReason === "aborted" || message.stopReason === "error")
+  );
+}
+
+function isContinueTriggerMessage(message: AgentMessage): boolean {
+  return message.role === "custom" && message.customType === CONTINUE_MESSAGE_TYPE;
+}
+
+function stripContinueMessages(messages: readonly AgentMessage[]): AgentMessage[] | undefined {
+  let changed = false;
+  const result: AgentMessage[] = [];
+  for (const message of messages) {
+    if (isContinueTriggerMessage(message)) {
+      changed = true;
+      while (result.length > 0) {
+        const prev = result.at(-1);
+        if (prev !== undefined && isAbortedOrErrorAssistant(prev)) {
+          result.pop();
+        } else {
+          break;
+        }
+      }
+      continue;
+    }
+    result.push(message);
+  }
+  return changed ? result : undefined;
+}
+
+function hasSessionHistory(branch: readonly SessionEntry[]): boolean {
+  return branch.some((entry) => {
+    if (entry.type === "message") return true;
+    return entry.type === "custom_message" && entry.customType !== CONTINUE_MESSAGE_TYPE;
+  });
+}
+
+function canContinuePlainBranch(branch: readonly SessionEntry[]): boolean {
+  for (let i = branch.length - 1; i >= 0; i -= 1) {
+    const entry = branch[i];
+    if (entry === undefined) continue;
+    if (entry.type === "custom_message") {
+      if (entry.customType === CONTINUE_MESSAGE_TYPE) continue;
+      return true;
+    }
+    if (entry.type !== "message") continue;
+    const msg = entry.message;
+    if (msg.role === "assistant") {
+      if (msg.stopReason === "aborted" || msg.stopReason === "error") continue;
+      return false;
+    }
+    if (msg.role === "user" || msg.role === "toolResult") return true;
+  }
+  return false;
 }
 
 function parseOptchatContextEvent(data: unknown): { readonly tokens: number | null } | undefined {
@@ -768,19 +821,36 @@ export default function ypiTui(pi: ExtensionAPI): void {
   let pendingInterruptAction: PendingInterruptAction | undefined;
   const toolRows = new Map<object, () => void>();
 
-  const flushPendingInterruptAction = (): boolean => {
+  const triggerContinue = (ctx: ExtensionContext): void => {
+    const branch = ctx.sessionManager.getBranch();
+    if (!optchatActive && !canContinuePlainBranch(branch)) {
+      ctx.ui.notify("Nothing interrupted to continue.", "info");
+      return;
+    }
+    if (
+      optchatActive &&
+      !hasSessionHistory(branch) &&
+      (optchatContextTokens === undefined || optchatContextTokens === 0)
+    ) {
+      ctx.ui.notify("Nothing to continue.", "info");
+      return;
+    }
+    pi.sendMessage(
+      {
+        customType: CONTINUE_MESSAGE_TYPE,
+        content: "",
+        display: false,
+      },
+      { triggerTurn: true },
+    );
+  };
+
+  const flushPendingInterruptAction = (ctx: ExtensionContext): boolean => {
     const action = pendingInterruptAction;
     if (action === undefined) return false;
     pendingInterruptAction = undefined;
     if (action.kind === "continue") {
-      pi.sendMessage(
-        {
-          customType: CONTINUE_MESSAGE_TYPE,
-          content: MANUAL_CONTINUE_PROMPT,
-          display: false,
-        },
-        { triggerTurn: true },
-      );
+      triggerContinue(ctx);
       return true;
     }
     pi.sendUserMessage(action.text);
@@ -1025,7 +1095,7 @@ export default function ypiTui(pi: ExtensionAPI): void {
           pendingInterruptAction = { kind: "user", text: promptText };
           if (ctx.isIdle()) {
             queueMicrotask(() => {
-              flushPendingInterruptAction();
+              flushPendingInterruptAction(ctx);
             });
           }
           requestEditorRender?.();
@@ -1033,21 +1103,14 @@ export default function ypiTui(pi: ExtensionAPI): void {
         },
         onContinueShortcut: () => {
           if (ctx.isIdle()) {
-            pi.sendMessage(
-              {
-                customType: CONTINUE_MESSAGE_TYPE,
-                content: MANUAL_CONTINUE_PROMPT,
-                display: false,
-              },
-              { triggerTurn: true },
-            );
+            triggerContinue(ctx);
             return;
           }
           pendingInterruptAction = { kind: "continue" };
           ctx.abort();
           if (ctx.isIdle()) {
             queueMicrotask(() => {
-              flushPendingInterruptAction();
+              flushPendingInterruptAction(ctx);
             });
           }
         },
@@ -1285,12 +1348,19 @@ export default function ypiTui(pi: ExtensionAPI): void {
     activity.endTool(event.toolCallId);
   });
 
+  pi.on("context_with_system", (event) => {
+    if (optchatActive) return undefined;
+    const filtered = stripContinueMessages(event.messages);
+    if (filtered === undefined) return undefined;
+    return { messages: filtered };
+  });
+
   pi.on("agent_settled", (event, ctx) => {
     speed = undefined;
     queuedPrompts.length = 0;
     activity.settleAgent();
     requestFooterRender?.();
-    const dispatched = flushPendingInterruptAction();
+    const dispatched = flushPendingInterruptAction(ctx);
     autoExit.onAgentSettled(event, ctx, dispatched);
   });
 

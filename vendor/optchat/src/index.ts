@@ -554,6 +554,38 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
     if (!active || !runStarted) return;
     const bounded = boundedMessage(event.message);
     const transientType = bounded.role === 'custom' && capabilities.transientCustomTypes?.includes(bounded.customType) ? bounded.customType : undefined;
+    if (transientType && textContent(bounded.content).trim() === '') {
+      while (run.length > 0) {
+        const last = run.at(-1);
+        if (last?.role === 'assistant' && (last.stopReason === 'aborted' || last.stopReason === 'error')) {
+          run.pop();
+        } else {
+          break;
+        }
+      }
+      logged = Math.min(logged, run.length);
+      keep = Math.min(keep, run.length);
+      if (run.at(-1)?.role === 'assistant') {
+        run = [];
+        capped = 0;
+        logged = 0;
+        keep = 0;
+        view = undefined;
+        providerContextTokens = undefined;
+        trailingContextChars = 0;
+      }
+      if (!run.some(m => m.role === 'user')) {
+        const marker: AgentMessage & { optchatTransientType?: string } = {
+          role: 'user',
+          content: '',
+          timestamp: bounded.timestamp,
+          optchatTransientType: transientType,
+        };
+        transientMessages.add(marker);
+        run.push(marker);
+      }
+      return;
+    }
     const message: AgentMessage & { optchatTransientType?: string } = bounded.role === 'custom' && transientType
       ? { role: 'user', content: textContent(bounded.content), timestamp: bounded.timestamp, optchatTransientType: transientType }
       : asUser(bounded);
