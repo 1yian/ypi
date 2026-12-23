@@ -112,6 +112,59 @@ function resolveCompactor(
   return undefined;
 }
 
+interface ProfileSelection {
+  readonly profileName: string;
+  readonly isPerSessionFork: boolean;
+  readonly isEphemeral: boolean;
+}
+
+function readFlagProfile(pi: ExtensionAPI): string | undefined {
+  const rawFlag = pi.getFlag("optchat-profile");
+  if (typeof rawFlag !== "string") return undefined;
+  const trimmed = rawFlag.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function resolveSessionProfile(
+  ctx: ExtensionContext,
+  reason: string,
+  bound: string | undefined,
+  flagProfile: string | undefined,
+  configuredProfile: string | undefined,
+): ProfileSelection | undefined {
+  if (bound !== undefined && flagProfile !== undefined && flagProfile !== bound) {
+    return undefined;
+  }
+  const isEphemeralSession = ctx.sessionManager.getSessionFile() === undefined;
+  const isPerSessionFork =
+    reason === "fork" && configuredProfile === undefined && flagProfile === undefined;
+  if (isPerSessionFork) {
+    return {
+      profileName: sessionProfileName(ctx.sessionManager.getSessionId()),
+      isPerSessionFork: true,
+      isEphemeral: isEphemeralSession,
+    };
+  }
+  if (bound !== undefined) {
+    return { profileName: bound, isPerSessionFork: false, isEphemeral: false };
+  }
+  if (flagProfile !== undefined) {
+    return { profileName: flagProfile, isPerSessionFork: false, isEphemeral: false };
+  }
+  if (isEphemeralSession) {
+    return {
+      profileName: sessionProfileName(ctx.sessionManager.getSessionId()),
+      isPerSessionFork: false,
+      isEphemeral: true,
+    };
+  }
+  return {
+    profileName: configuredProfile ?? sessionProfileName(ctx.sessionManager.getSessionId()),
+    isPerSessionFork: false,
+    isEphemeral: false,
+  };
+}
+
 export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
   const config = loadOptChatConfig();
   if (config === undefined) return;
@@ -126,10 +179,19 @@ export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
 
   pi.on("session_start", (event, ctx) => {
     const bound = findBoundProfile(ctx);
-    const isPerSessionFork = event.reason === "fork" && config.profile === undefined;
-    const profileName = isPerSessionFork
-      ? sessionProfileName(ctx.sessionManager.getSessionId())
-      : (bound ?? config.profile ?? sessionProfileName(ctx.sessionManager.getSessionId()));
+    const selection = resolveSessionProfile(
+      ctx,
+      event.reason,
+      bound,
+      readFlagProfile(pi),
+      config.profile,
+    );
+    if (selection === undefined) {
+      ephemeralProfileDir = undefined;
+      return;
+    }
+
+    const { profileName, isPerSessionFork, isEphemeral } = selection;
     if (isPerSessionFork && bound !== undefined && bound !== profileName) {
       const hasBranchMessages = ctx.sessionManager
         .getBranch()
@@ -142,10 +204,6 @@ export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
       }
     }
     const profileDir = ensureProfileDir(profilesRaw, profilesUrl, config.memoryHome, profileName);
-    const isEphemeral =
-      (bound === undefined || isPerSessionFork) &&
-      config.profile === undefined &&
-      ctx.sessionManager.getSessionFile() === undefined;
     ephemeralProfileDir = isEphemeral ? profileDir : undefined;
 
     if (bound === undefined || profileName !== bound) {

@@ -87,7 +87,13 @@
       }
     },
     {
-      "files": ["src/generation-timeout.ts", "src/optchat.ts", "src/tui.ts", "src/calm.ts"],
+      "files": [
+        "src/generation-timeout.ts",
+        "src/async-bash.ts",
+        "src/optchat.ts",
+        "src/tui.ts",
+        "src/calm.ts"
+      ],
       "rules": {
         "import/no-default-export": "off"
       }

@@ -83,7 +83,7 @@ export function createCompressor(registry: ModelRegistry, choice: () => ModelCho
     const tries: string[] = [];
     const ask = async () => {
       const thinking = reasoningFor(model, selected.thinking);
-      const anthropic = model.api === 'anthropic-messages';
+      const anthropic = model.api === 'anthropic-messages' || model.api === 'vertex-claude-api';
       const prefix = anthropic && view.length > 1 ? `${model.provider}/${model.id}/${thinking ?? 'off'}\n${view.slice(0, -1).join('')}` : undefined;
       const warmed = prefix ? await gate(prefix, signal) : () => {};
       try {

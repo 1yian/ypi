@@ -52,6 +52,7 @@ const BUNDLED_PACKAGES: readonly BundledExtension[] = [
 
 const CORE_EXTENSIONS: readonly string[] = [
   "src/generation-timeout.ts",
+  "src/async-bash.ts",
   "src/optchat.ts",
   "src/tui.ts",
   "src/calm.ts",
@@ -163,6 +164,7 @@ export function formatYpiHelp(): string {
     "  YPI_AUTO_EXIT_MS    Grace window in ms before auto-exit (default: 2500)",
     "  YPI_PI_BIN          Path to pi executable (default: pi)",
     "  YPI_OPTCHAT=0       Disable OptChat memory (on by default)",
+    "  YPI_OPTCHAT_PROFILE Optional persistent OptChat profile name (default: per-session)",
     "  YPI_OPTCHAT_CONFIG  Explicit path to optchat.json",
     "  YPI_CALM_FILE       Explicit path for persisted /calm state",
   ].join("\n");

@@ -7,15 +7,13 @@ const DEFAULT_FOLD_TOKENS = 256_000;
 const DEFAULT_COMPACTOR_PROVIDER = "tier";
 const DEFAULT_COMPACTOR_MODEL = "compact";
 
+const ProfileNameSchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/u);
 const ThinkingLevelSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
 const OptChatConfigSchema = z.object({
   enabled: z.boolean().default(true),
   memoryHome: z.string().min(1).optional(),
-  profile: z
-    .string()
-    .regex(/^[a-z0-9][a-z0-9_-]{0,63}$/u)
-    .optional(),
+  profile: ProfileNameSchema.optional(),
   compactorProvider: z.string().min(1).optional(),
   compactorModel: z.string().min(1).optional(),
   thinking: ThinkingLevelSchema.default("low"),
@@ -77,6 +75,12 @@ function findOptChatConfigPath(
   );
 }
 
+function resolveProfileFromEnv(env: NodeJS.ProcessEnv): string | undefined {
+  const raw = env["YPI_OPTCHAT_PROFILE"]?.trim();
+  if (raw === undefined || raw.length === 0) return undefined;
+  return ProfileNameSchema.parse(raw);
+}
+
 export function loadOptChatConfig(
   cwd: string = process.cwd(),
   explicitPath?: string,
@@ -87,12 +91,13 @@ export function loadOptChatConfig(
   const agentDir = resolveAgentDir(env);
   const defaultMemoryHome = join(agentDir, "ypi", "optchat");
   const configPath = explicitPath ?? findOptChatConfigPath(cwd, env);
+  const envProfile = resolveProfileFromEnv(env);
 
   if (configPath === undefined || !existsSync(configPath)) {
     return {
       configPath: undefined,
       memoryHome: defaultMemoryHome,
-      profile: undefined,
+      profile: envProfile,
       compactorProvider: DEFAULT_COMPACTOR_PROVIDER,
       compactorModel: DEFAULT_COMPACTOR_MODEL,
       thinking: "low",
@@ -114,7 +119,7 @@ export function loadOptChatConfig(
   return {
     configPath,
     memoryHome,
-    profile: parsed.profile,
+    profile: envProfile ?? parsed.profile,
     compactorProvider: parsed.compactorProvider ?? DEFAULT_COMPACTOR_PROVIDER,
     compactorModel: parsed.compactorModel ?? DEFAULT_COMPACTOR_MODEL,
     thinking: parsed.thinking,

@@ -16,6 +16,7 @@
       "./node_modules/pi-web-access/dist",
       "./node_modules/@ff-labs/pi-fff/src/index.ts",
       "./src/generation-timeout.ts",
+      "./src/async-bash.ts",
       "./src/optchat.ts",
       "./src/tui.ts",
       "./src/calm.ts"

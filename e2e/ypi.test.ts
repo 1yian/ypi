@@ -1021,6 +1021,14 @@ void test("loadOptChatConfig defaults OptChat on with tier/compact at 256k fold 
     assert.equal(defaults.foldOnCacheExpiry, true);
 
     assert.equal(
+      loadOptChatConfig(dir, undefined, {
+        PI_CODING_AGENT_DIR: agentDir,
+        YPI_OPTCHAT_PROFILE: "work",
+      })?.profile,
+      "work",
+    );
+
+    assert.equal(
       loadOptChatConfig(dir, undefined, { PI_CODING_AGENT_DIR: agentDir, YPI_OPTCHAT: "0" }),
       undefined,
     );
@@ -1309,6 +1317,7 @@ async function createOptChatHarness(
   agentDir: string,
   sessionManager: SessionManager,
   theme: Theme,
+  flagProfile?: string,
 ): Promise<OptChatHarness> {
   const eventBus = createEventBus();
   const loaded = await discoverAndLoadExtensions(
@@ -1318,6 +1327,9 @@ async function createOptChatHarness(
     eventBus,
   );
   assert.deepEqual(loaded.errors, []);
+  if (flagProfile !== undefined) {
+    loaded.runtime.flagValues.set("optchat-profile", flagProfile);
+  }
 
   const modelRuntime = await ModelRuntime.create({
     refreshOnCreate: false,
@@ -1483,8 +1495,9 @@ void test("Pi /tree rewind, /fork isolation, and named-profile pre-session histo
           readonly reason: "fork";
           readonly previousSessionFile?: string;
         },
+    flagProfile?: string,
   ): Promise<OptChatHarness> => {
-    const h = await createOptChatHarness(dir, agentDir, sessionManager, theme);
+    const h = await createOptChatHarness(dir, agentDir, sessionManager, theme, flagProfile);
     activeHarnesses.add(h);
     await h.runner.emit(event);
     return h;
@@ -1500,6 +1513,29 @@ void test("Pi /tree rewind, /fork isolation, and named-profile pre-session histo
   try {
     initTheme("dark");
     const theme = buildThemeFromJson(join(ROOT, "themes", "ypi.json"));
+
+    const flaggedS1 = SessionManager.create(dir, sessionsDir);
+    const flaggedH1 = await startHarness(
+      flaggedS1,
+      theme,
+      { type: "session_start", reason: "startup" },
+      "work",
+    );
+    await flaggedH1.runTurn("work-persist-q", "work-persist-a");
+    assert.equal(flaggedH1.captured.statuses.get("optchat"), "memory · 2 msgs");
+    await stopHarness(flaggedH1);
+
+    const flaggedS2 = SessionManager.create(dir, sessionsDir);
+    const flaggedH2 = await startHarness(
+      flaggedS2,
+      theme,
+      { type: "session_start", reason: "startup" },
+      "work",
+    );
+    assert.equal(flaggedH2.captured.statuses.get("optchat"), "memory · 2 msgs");
+    const workZ0 = await flaggedH2.zoom(0, 1);
+    assert.ok(workZ0.includes("work-persist-q"));
+    await stopHarness(flaggedH2);
 
     const s1 = SessionManager.create(dir, sessionsDir);
     const h1 = await startHarness(s1, theme, { type: "session_start", reason: "startup" });
