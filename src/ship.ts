@@ -100,12 +100,11 @@ export function createShip(): Ship {
     const drift = (direction * (ticks % TICKS_PER_MOVE)) / TICKS_PER_MOVE;
     const deep = blend(theme.colors.mdLink, theme.colors.border, 0.55);
     const { hull } = paintBoat(theme);
-    const spray = swell > 0 ? { bg: blend(theme.colors.border, deep, swell) } : {};
     let output = "";
     for (let column = 0; column < width; column += 1) {
       const offset = column - position;
       if (offset === 0 || offset === HULL_WIDTH - 1) {
-        output += theme.style(offset === 0 ? STERN : BOW, { fg: hull, ...spray });
+        output += theme.style(offset === 0 ? STERN : BOW, { fg: hull });
         continue;
       }
       if (offset > 0 && offset < HULL_WIDTH - 1) {
