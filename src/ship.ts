@@ -1,17 +1,16 @@
 import { blend, type PaintColor, type Theme } from "./visuals.ts";
 
 const RISE = "\u{E0BA}";
-const BILLOW = "\u{E0B4}";
-const STERN = "\u{E0BE}";
+const FALL = "\u{E0B8}";
+const STERN = "\u{E0B6}";
 const BOW = "\u{E0BC}";
-const PEAK = "\u{1FB3F}";
-const HULL_WIDTH = 7;
+const HULL_WIDTH = 6;
 const RIGGING = [
-  [{ column: 3, glyph: PEAK, part: "main" }],
+  [{ column: 3, glyph: FALL, part: "main" }],
   [
     { column: 2, glyph: RISE, part: "jib" },
     { column: 3, glyph: "█", part: "main" },
-    { column: 4, glyph: BILLOW, part: "main" },
+    { column: 4, glyph: FALL, part: "main" },
   ],
 ] as const;
 const BOW_WAVE = [0.7, 0.35] as const;

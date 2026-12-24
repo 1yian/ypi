@@ -783,7 +783,7 @@ void test("Pi isolated extension loading hides all tool calls in calm mode, sail
     const sailing = editorRaw.render(90).map((line) => stripTerminalSequences(line));
     assert.deepEqual(
       sailing.slice(0, 3).map((line) => line.slice(3, 10).trimEnd()),
-      ["   \u{1FB3F}", "  \u{E0BA}█\u{E0B4}", "\u{E0BE}█████\u{E0BC}"],
+      ["   \u{E0B8}", "  \u{E0BA}█\u{E0B8}", "\u{E0B6}████\u{E0BC}▁"],
       "the sailboat sails above the composer while the agent works",
     );
     assert.match(sailing[3] ?? "", /^ ╭.*thinking.*0:0\d ─╮ $/u, "the box keeps its top edge");

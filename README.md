@@ -89,7 +89,7 @@ Set `"foldTokens"` to fold earlier than the model limit. Set `"enabled": false` 
 Run `/calm` inside Pi to toggle zen focus mode (persisted to `~/.pi/agent/ypi-calm`, overridable via `YPI_CALM_FILE`):
 
 - Hides all tool execution rows, including expanded ones, while keeping everything in LLM context and `/export`.
-- A small sailboat with a billowing mainsail sails above the composer while the agent works and leaves when it is idle. The sky follows your local time.
+- A small sailboat with a tall mainsail and a rounded stern sails above the composer while the agent works and leaves when it is idle. The sky follows your local time.
 - `/calm` again brings every tool row back, along with a `▸ thinking` line per thought that opens on click.
 
 ## Composer shortcuts & worker mode
