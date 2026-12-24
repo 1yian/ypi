@@ -42,6 +42,6 @@ export function spawnDreamWorker(
     onFinished(1, stdout, error.message);
   });
   child.on("close", (code) => {
-    onFinished(code ?? 0, stdout.trim(), stderr.trim());
+    onFinished(code ?? 1, stdout.trim(), stderr.trim());
   });
 }

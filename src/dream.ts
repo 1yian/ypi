@@ -33,6 +33,7 @@ import {
   isDreamDue,
   loadDreamState,
   openReadOnlyOptChatMemory,
+  ownsDreamLock,
   readActiveDreamLock,
   readDreamRuns,
   formatDreamRun,
@@ -43,7 +44,7 @@ import {
   type DreamState,
   type ReadOnlyOptChatSnapshot,
 } from "./dream-store.ts";
-import { DREAM_TOOL_NAMES, registerDreamTools } from "./dream-tools.ts";
+import { createDreamTools } from "./dream-tools.ts";
 import {
   AUTO_MEMORY_PROFILE,
   buildDreamPrompt,
@@ -99,6 +100,7 @@ type DreamResult =
   | {
       readonly status: "skipped";
       readonly reason:
+        | "disabled"
         | "not_main_profile"
         | "profile_missing"
         | "already_dreamed_today"
@@ -122,9 +124,9 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function defaultDreamConfig(): ResolvedDreamConfig {
+function dreamConfigWithoutOptChat(): ResolvedDreamConfig {
   return {
-    enabled: true,
+    enabled: false,
     provider: undefined,
     model: undefined,
     thinking: undefined,
@@ -257,6 +259,8 @@ async function executeDreamSession(input: DreamExecutionInput): Promise<DreamExe
     noSkills: true,
     noPromptTemplates: true,
     noThemes: true,
+    noContextFiles: true,
+    systemPrompt: DREAM_SYSTEM_PROMPT,
     additionalExtensionPaths,
     extensionsOverride: (base) => {
       const seen = new Set<string>();
@@ -271,30 +275,21 @@ async function executeDreamSession(input: DreamExecutionInput): Promise<DreamExe
       });
       return { ...base, extensions: filtered };
     },
-    extensionFactories: [
-      (pi) => {
-        registerDreamTools(pi, input.staging, input.snapshot);
-        pi.on("before_agent_start", (event) => {
-          event.systemPromptOptions.customPrompt = DREAM_SYSTEM_PROMPT;
-          event.systemPromptOptions.contextFiles = [];
-        });
-      },
-    ],
   });
   await loader.reload();
 
+  const customTools = createDreamTools(input.staging, input.snapshot);
   const { session } = await createAgentSession({
     cwd: input.staging.root,
     agentDir: input.agentDir,
     resourceLoader: loader,
     settingsManager,
     sessionManager: SessionManager.inMemory(),
-    noTools: "builtin",
-    tools: [...DREAM_TOOL_NAMES],
+    customTools,
+    tools: customTools.map((tool) => tool.name),
   });
 
   let turns = 0;
-  let hitMaxTurns = false;
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -307,13 +302,9 @@ async function executeDreamSession(input: DreamExecutionInput): Promise<DreamExe
     const modelLabel = `${model.provider}/${model.id} (${session.thinkingLevel})`;
 
     const unsubscribe = session.subscribe((event) => {
-      if (event.type === "turn_end") {
-        turns += 1;
-        if (turns >= input.dreamConfig.maxTurns && !hitMaxTurns) {
-          hitMaxTurns = true;
-          void session.abort();
-        }
-      }
+      if (event.type !== "turn_start") return;
+      turns += 1;
+      if (turns > input.dreamConfig.maxTurns) void session.abort();
     });
 
     timer = setTimeout(() => {
@@ -333,18 +324,14 @@ async function executeDreamSession(input: DreamExecutionInput): Promise<DreamExe
     if (timedOut) {
       throw new Error(`Dream timed out after ${input.dreamConfig.timeoutMs}ms.`);
     }
-    if (hitMaxTurns) {
+    if (turns > input.dreamConfig.maxTurns) {
       throw new Error(`Dream exceeded max turns (${input.dreamConfig.maxTurns}).`);
     }
 
-    const lastAssistant = session.messages.findLast((msg) => msg.role === "assistant");
-    if (lastAssistant?.role === "assistant") {
-      if (lastAssistant.stopReason === "error") {
-        throw new Error(`Dream model error: ${lastAssistant.errorMessage ?? "unknown error"}`);
-      }
-      if (lastAssistant.stopReason === "aborted") {
-        throw new Error("Dream run was aborted.");
-      }
+    const answer = session.messages.findLast((message) => message.role === "assistant");
+    if (answer?.stopReason !== "stop") {
+      const reason = answer?.errorMessage ?? "the model stopped early";
+      throw new Error(`Dream did not finish its answer: ${reason}`);
     }
 
     const rawText = session.getLastAssistantText()?.trim() ?? "";
@@ -375,19 +362,23 @@ function computeReviewStartMessageId(
   now: Date,
   force: boolean,
 ): number | undefined {
-  if (snapshot.messageCount === 0) return undefined;
+  const cursor = state.lastMessageId;
+  const reviewed = cursor === undefined ? undefined : snapshot.memory.root[cursor];
+  const cursorMatchesHistory =
+    reviewed !== undefined &&
+    (state.lastMessageDate === undefined || state.lastMessageDate === reviewed.date);
 
-  if (state.lastMessageId !== undefined) {
-    const nextId = state.lastMessageId + 1;
-    if (nextId < snapshot.messageCount) return nextId;
-    if (!force) return undefined;
-    return Math.max(0, snapshot.messageCount - FALLBACK_FORCE_LOOKBACK_MESSAGES);
+  let start: number | undefined;
+  if (cursorMatchesHistory) {
+    start = reviewed.i < snapshot.lastMessageId ? reviewed.i + 1 : undefined;
+  } else {
+    const lookbackMs = now.getTime() - FIRST_RUN_LOOKBACK_MS;
+    const lastReviewedMs = Date.parse(state.lastMessageDate ?? "");
+    start = snapshot.findFirstMessageSince(
+      Number.isFinite(lastReviewedMs) ? Math.min(lookbackMs, lastReviewedMs) : lookbackMs,
+    );
   }
-
-  const cutoffMs = now.getTime() - FIRST_RUN_LOOKBACK_MS;
-  const recentStart = snapshot.findFirstMessageSince(cutoffMs);
-  if (recentStart !== undefined) return recentStart;
-  if (!force) return undefined;
+  if (start !== undefined || !force) return start;
   return Math.max(0, snapshot.messageCount - FALLBACK_FORCE_LOOKBACK_MESSAGES);
 }
 
@@ -413,34 +404,45 @@ function resolveDreamContext(options: RunDreamOptions): ResolvedDreamContext {
     profileDir: resolve(memoryHome, "profiles", profileName),
     agentDir,
     packageRoot: options.packageRoot ?? resolve(import.meta.dirname, ".."),
-    dreamConfig: options.dreamConfig ?? loadedConfig?.dream ?? defaultDreamConfig(),
+    dreamConfig: options.dreamConfig ?? loadedConfig?.dream ?? dreamConfigWithoutOptChat(),
     now: options.now ?? new Date(),
     force: options.force === true,
     checkSchedule: options.checkSchedule === true,
   };
 }
 
+interface DreamReview {
+  readonly snapshot: ReadOnlyOptChatSnapshot;
+  readonly startMessageId: number;
+}
+
 function commitDreamSuccess(params: {
   readonly ctx: ResolvedDreamContext;
   readonly priorState: DreamState;
-  readonly snapshot: ReadOnlyOptChatSnapshot;
+  readonly review: DreamReview;
   readonly staging: DreamStaging;
   readonly output: DreamExecutionOutput;
   readonly runId: string;
   readonly startedAt: string;
   readonly startedMs: number;
-  readonly reviewStartMessageId: number;
 }): DreamResult {
-  const { ctx, priorState, snapshot, staging, output, runId, startedAt, startedMs } = params;
+  const { ctx, priorState, review, staging, output, runId, startedAt, startedMs } = params;
+  const { snapshot, startMessageId } = review;
   const merge = applyDreamStaging(ctx.profileDir, staging);
   const finishedAt = new Date().toISOString();
-  const nextLastMessageId =
-    merge.deferred.length === 0 ? snapshot.lastMessageId : priorState.lastMessageId;
+  const reviewed =
+    merge.deferred.length === 0
+      ? {
+          lastMessageId: snapshot.lastMessageId,
+          lastMessageDate: snapshot.memory.root[snapshot.lastMessageId]?.date,
+        }
+      : priorState;
 
   const nextState: DreamState = {
     lastDreamDate: dueDreamSlotDate(ctx.now, ctx.dreamConfig.hour, ctx.dreamConfig.minute),
     lastDreamAt: finishedAt,
-    ...(nextLastMessageId !== undefined ? { lastMessageId: nextLastMessageId } : {}),
+    lastMessageId: reviewed.lastMessageId,
+    lastMessageDate: reviewed.lastMessageDate,
     lastAttemptAt: finishedAt,
     lastStatus: "ok",
     lastSummary: output.summary,
@@ -459,7 +461,7 @@ function commitDreamSuccess(params: {
     status: "ok",
     model: output.model,
     turns: output.turns,
-    reviewFromId: params.reviewStartMessageId,
+    reviewFromId: startMessageId,
     reviewToId: snapshot.lastMessageId,
     totalMessages: snapshot.messageCount,
     merge,
@@ -471,15 +473,14 @@ function commitDreamSuccess(params: {
 
 function recordDreamFailure(params: {
   readonly ctx: ResolvedDreamContext;
-  readonly priorState: DreamState;
-  readonly snapshot: ReadOnlyOptChatSnapshot;
+  readonly review: DreamReview | undefined;
   readonly runId: string;
   readonly startedAt: string;
   readonly startedMs: number;
-  readonly reviewStartMessageId: number;
   readonly error: unknown;
 }): DreamResult {
-  const { ctx, priorState, snapshot, runId, startedAt, startedMs } = params;
+  const { ctx, review, runId, startedAt, startedMs } = params;
+  const priorState = loadDreamState(ctx.profileDir);
   const message = errorText(params.error);
   const finishedAt = new Date().toISOString();
   const failedState: DreamState = {
@@ -490,7 +491,7 @@ function recordDreamFailure(params: {
     lastRunId: runId,
     consecutiveFailures: priorState.consecutiveFailures + 1,
   };
-  saveDreamState(ctx.profileDir, failedState);
+  if (ownsDreamLock(ctx.profileDir, runId)) saveDreamState(ctx.profileDir, failedState);
 
   const logPath = writeDreamRun(ctx.profileDir, {
     runId,
@@ -499,9 +500,9 @@ function recordDreamFailure(params: {
     finishedAt,
     durationMs: Date.now() - startedMs,
     status: "failed",
-    reviewFromId: params.reviewStartMessageId,
-    reviewToId: snapshot.lastMessageId,
-    totalMessages: snapshot.messageCount,
+    reviewFromId: review?.startMessageId,
+    reviewToId: review?.snapshot.lastMessageId,
+    totalMessages: review?.snapshot.messageCount,
     error: message,
   });
 
@@ -510,35 +511,15 @@ function recordDreamFailure(params: {
 
 export async function runDream(options: RunDreamOptions = {}): Promise<DreamResult> {
   const ctx = resolveDreamContext(options);
+  const isScheduledRun = ctx.checkSchedule && !ctx.force;
+  if (isScheduledRun && !ctx.dreamConfig.enabled) {
+    return { status: "skipped", reason: "disabled" };
+  }
   if (!isAutoMemoryProfile(ctx.profileName)) {
     return { status: "skipped", reason: "not_main_profile" };
   }
   if (!existsSync(ctx.profileDir)) {
     return { status: "skipped", reason: "profile_missing" };
-  }
-
-  const priorState = loadDreamState(ctx.profileDir);
-  if (
-    !ctx.force &&
-    ctx.checkSchedule &&
-    !isDreamDue(priorState, ctx.now, ctx.dreamConfig.hour, ctx.dreamConfig.minute)
-  ) {
-    return { status: "skipped", reason: "already_dreamed_today" };
-  }
-
-  const snapshot = await openReadOnlyOptChatMemory(ctx.profileDir);
-  if (snapshot.messageCount === 0) {
-    return { status: "skipped", reason: "no_messages" };
-  }
-
-  const reviewStartMessageId = computeReviewStartMessageId(
-    priorState,
-    snapshot,
-    ctx.now,
-    ctx.force,
-  );
-  if (reviewStartMessageId === undefined) {
-    return { status: "skipped", reason: "no_new_messages" };
   }
 
   const runId = randomUUID().slice(0, 8);
@@ -549,10 +530,29 @@ export async function runDream(options: RunDreamOptions = {}): Promise<DreamResu
 
   const startedMs = Date.now();
   const startedAt = ctx.now.toISOString();
-  let staging: DreamStaging | undefined;
+  let review: DreamReview | undefined;
 
   try {
-    staging = createDreamStaging(ctx.profileDir, runId);
+    const priorState = loadDreamState(ctx.profileDir);
+    if (
+      isScheduledRun &&
+      !isDreamDue(priorState, ctx.now, ctx.dreamConfig.hour, ctx.dreamConfig.minute)
+    ) {
+      return { status: "skipped", reason: "already_dreamed_today" };
+    }
+
+    const snapshot = await openReadOnlyOptChatMemory(ctx.profileDir);
+    if (snapshot.messageCount === 0) {
+      return { status: "skipped", reason: "no_messages" };
+    }
+
+    const startMessageId = computeReviewStartMessageId(priorState, snapshot, ctx.now, ctx.force);
+    if (startMessageId === undefined) {
+      return { status: "skipped", reason: "no_new_messages" };
+    }
+    review = { snapshot, startMessageId };
+
+    const staging = createDreamStaging(ctx.profileDir, runId);
     const prompt = buildDreamPrompt({
       memoryDir: staging.memoryDir,
       agentsMdPath: staging.agentsMdPath,
@@ -562,8 +562,8 @@ export async function runDream(options: RunDreamOptions = {}): Promise<DreamResu
       lastMessageId:
         priorState.lastMessageId !== undefined
           ? String(priorState.lastMessageId)
-          : `none (first dream - starting at message ${reviewStartMessageId})`,
-      reviewStartMessageId,
+          : `none (first dream - starting at message ${startMessageId})`,
+      reviewStartMessageId: startMessageId,
       currentMessageCount: snapshot.messageCount,
       today: formatLocalDate(ctx.now),
     });
@@ -582,27 +582,17 @@ export async function runDream(options: RunDreamOptions = {}): Promise<DreamResu
     return commitDreamSuccess({
       ctx,
       priorState,
-      snapshot,
+      review,
       staging,
       output,
       runId,
       startedAt,
       startedMs,
-      reviewStartMessageId,
     });
   } catch (error) {
-    return recordDreamFailure({
-      ctx,
-      priorState,
-      snapshot,
-      runId,
-      startedAt,
-      startedMs,
-      reviewStartMessageId,
-      error,
-    });
+    return recordDreamFailure({ ctx, review, runId, startedAt, startedMs, error });
   } finally {
-    if (staging !== undefined) cleanupDreamStaging(staging);
+    cleanupDreamStaging(ctx.profileDir, runId);
     lock.release();
   }
 }
@@ -799,7 +789,7 @@ export async function runDreamCli(
   const config = loadOptChatConfig(process.cwd(), undefined, env);
   const agentDir = resolveAgentDir(env);
   const memoryHome = resolveMemoryHome(env);
-  const dreamConfig = config?.dream ?? defaultDreamConfig();
+  const dreamConfig = config?.dream ?? dreamConfigWithoutOptChat();
   const profileDir = resolve(memoryHome, "profiles", AUTO_MEMORY_PROFILE);
 
   if (argv.includes("--install-schedule")) {
