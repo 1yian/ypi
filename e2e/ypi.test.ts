@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  AssistantMessageComponent,
   createEventBus,
   discoverAndLoadExtensions,
   ExtensionRunner,
@@ -1898,6 +1899,48 @@ void test("a memory listed in a dream opens on click and offers editing", () => 
   } finally {
     if (previous === undefined) delete process.env["OPTCHAT_HOME"];
     else process.env["OPTCHAT_HOME"] = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const renderReply = (text: string): string[] =>
+  new AssistantMessageComponent({
+    role: "assistant",
+    content: [
+      { type: "thinking", thinking: "a private thought" },
+      { type: "text", text },
+    ],
+    api: "openai-completions",
+    provider: "test",
+    model: "test",
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: "stop",
+    timestamp: 0,
+  })
+    .render(40)
+    .map((line) => stripTerminalSequences(line).trimEnd())
+    .filter((line) => line.length > 0);
+
+void test("each reply starts with a dot, its other lines sit under the text, and thinking has no dot", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ypi-marks-"));
+  try {
+    initTheme("dark");
+    const loaded = await discoverAndLoadExtensions([join(ROOT, "src", "tui.ts")], dir, dir);
+    assert.deepEqual(loaded.errors, []);
+    assert.deepEqual(renderReply("First message, long enough that it has to wrap."), [
+      " a private thought",
+      " • First message, long enough that it",
+      "   has to wrap.",
+    ]);
+    assert.deepEqual(renderReply("Second message."), [" a private thought", " • Second message."]);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

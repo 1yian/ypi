@@ -28,6 +28,7 @@ import {
   type ModelStatus,
   type StatusLine,
 } from "./status-line.ts";
+import { markAssistantMessages } from "./message-marks.ts";
 import { groupToolCalls, type ToolGroups } from "./tool-groups.ts";
 import { createToolRows } from "./tool-rows.ts";
 
@@ -367,6 +368,8 @@ export default function ypiTui(pi: ExtensionAPI): void {
     }
     return groupCache.groups;
   };
+
+  markAssistantMessages(() => activeCtx?.ui.theme);
 
   const toolRows = createToolRows({
     isHidden: isHidingTools,
