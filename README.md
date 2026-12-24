@@ -11,7 +11,7 @@ A user-agnostic, provider-agnostic [Pi](https://pi.dev) harness bundle packaging
 - **Menus (`src/hub.ts`)** - `/dream`, `/memory`, and `/tiers` (or `/ypi`) open one overlay: what each night's dream changed and whether it worked, with every memory it touched one click from reading and editing, a searchable memory browser and editor, and a full tier editor for descriptions, chains, effort, order, `auto`, and per-folder rules, usable entirely by mouse or by keyboard.
 - **Generation timeout (`src/generation-timeout.ts`)** - lets a model stay silent for up to 30 minutes mid-response (for example while Gemini writes one large tool call, which it does not stream) instead of Pi cutting the stream after its default 5 minute idle timeout and retrying the same request forever. An explicit `httpIdleTimeoutMs` in Pi settings always wins.
 - **Async Bash (`src/async-bash.ts`)** - extends Pi's `bash` tool with automatic backgrounding on foreground timeout (default 30s, max 600s) or new user input, explicit `run_in_background`, `ctrl+b` foreground backgrounding, recurring `remind_after` reminders (default 30m, max 24h, or `null` to disable), event-driven completion/failure notifications, the `task` management tool, and a below-editor strip of running jobs (`↓` or click to open) with live `/tasks` output.
-- **Calm Mode (`src/calm.ts`)** - `/calm` hides tool calls and thinking, and sails a small boat above the composer while the agent works (sails, sun, and moon need a Nerd Font).
+- **Calm Mode (`src/calm.ts`)** - `/calm` hides tool calls and thinking, and sails a small ship above the composer while the agent works (sails, sun, and moon need a Nerd Font).
 
 No hardcoded user paths, no hardcoded providers, no orchestrator coupling. Bring your own providers, tiers, and model credentials.
 
@@ -89,7 +89,7 @@ Set `"foldTokens"` to fold earlier than the model limit. Set `"enabled": false` 
 Run `/calm` inside Pi to toggle zen focus mode (persisted to `~/.pi/agent/ypi-calm`, overridable via `YPI_CALM_FILE`):
 
 - Hides all tool execution rows, including expanded ones, while keeping everything in LLM context and `/export`.
-- A small sailboat sails above the composer while the agent works and leaves when it is idle. The sky follows your local time.
+- A small two-masted ship sails above the composer while the agent works and leaves when it is idle. The sky follows your local time.
 - `/calm` again brings every tool row back, along with a `▸ thinking` line per thought that opens on click.
 
 ## Composer shortcuts & worker mode

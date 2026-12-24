@@ -4,18 +4,20 @@ const RISE = "\u{E0BA}";
 const FALL = "\u{E0B8}";
 const STERN = "\u{E0BE}";
 const BOW = "\u{E0BC}";
-const PEAK = "\u{1FB3F}";
-const HULL_WIDTH = 7;
-const RIGGING = [
-  [{ column: 3, glyph: PEAK, part: "main" }],
-  [
-    { column: 2, glyph: RISE, part: "jib" },
-    { column: 3, glyph: "█", part: "main" },
-    { column: 4, glyph: FALL, part: "main" },
-  ],
+const DECK = [
+  { column: 0, glyph: "▄", part: "hull" },
+  { column: 2, glyph: RISE, part: "jib" },
+  { column: 3, glyph: FALL, part: "main" },
+  { column: 5, glyph: RISE, part: "jib" },
+  { column: 6, glyph: FALL, part: "main" },
+  { column: 8, glyph: RISE, part: "hull" },
 ] as const;
-const BOW_WAVE = [0.7, 0.35] as const;
-const WAKE = [0.35] as const;
+const MIRRORED: Readonly<Record<(typeof DECK)[number]["glyph"], string>> = {
+  [RISE]: FALL,
+  [FALL]: RISE,
+  "▄": "▄",
+};
+const HULL_WIDTH = 9;
 const SUN = "\u{F0599} ";
 const MOON = "\u{F0594} ";
 const ORB_WIDTH = 3;
@@ -23,7 +25,7 @@ const SWELL = ["▁", "▂", "▃", "▄"] as const;
 const CREST = SWELL.length - 1;
 const HALF_WAVE_MIN = 9;
 const HALF_WAVE_SPAN = 5;
-const TROUGH_RADIUS = 5;
+const TROUGH_RADIUS = 7;
 const TICKS_PER_MOVE = 4;
 const SWELL_STEP = 0.12;
 const STAR_SPACING = 11;
@@ -32,7 +34,6 @@ const NIGHT_END = 6;
 
 export const SHIP_TICK_MS = 220;
 export const SHIP_MIN_WIDTH = 24;
-const SKY_ROWS = RIGGING.length;
 
 export interface Ship {
   readonly tick: (sailing: boolean) => void;
@@ -90,30 +91,23 @@ export function createShip(): Ship {
   let swell = 0;
   let span = 0;
 
-  const displacedWater = (offset: number): number => {
-    const ahead = direction > 0 ? offset - HULL_WIDTH : -offset - 1;
-    const behind = direction > 0 ? -offset - 1 : offset - HULL_WIDTH;
-    return BOW_WAVE[ahead] ?? WAKE[behind] ?? 0;
-  };
-
   const waterRow = (theme: Theme, width: number): string => {
     const center = position + Math.floor(HULL_WIDTH / 2);
     const drift = (direction * (ticks % TICKS_PER_MOVE)) / TICKS_PER_MOVE;
     const deep = blend(theme.colors.mdLink, theme.colors.border, 0.55);
     const { hull } = paintBoat(theme);
-    const spray = swell > 0 ? { bg: blend(theme.colors.border, deep, swell) } : {};
     let output = "";
     for (let column = 0; column < width; column += 1) {
       const offset = column - position;
       if (offset === 0 || offset === HULL_WIDTH - 1) {
-        output += theme.style(offset === 0 ? STERN : BOW, { fg: hull, ...spray });
+        output += theme.style(offset === 0 ? STERN : BOW, { fg: hull });
         continue;
       }
       if (offset > 0 && offset < HULL_WIDTH - 1) {
         output += theme.style("█", { fg: hull });
         continue;
       }
-      const height = Math.max(waveHeight(column - center - drift), displacedWater(offset)) * swell;
+      const height = waveHeight(column - center - drift) * swell;
       const glyph = SWELL[Math.round(height * CREST)] ?? SWELL[0];
       output += theme.style(glyph, { fg: blend(deep, theme.colors.mdLink, height) });
     }
@@ -128,18 +122,21 @@ export function createShip(): Ship {
     });
   };
 
-  const skyRow = (theme: Theme, width: number, row: number, night: boolean): string[] => {
+  const skyRow = (theme: Theme, width: number, night: boolean): string[] => {
     const cells: string[] = Array.from({ length: width }, () => " ");
     if (night) {
-      for (let slot = row; slot * STAR_SPACING < width * SKY_ROWS; slot += SKY_ROWS) {
-        const column =
-          Math.floor((slot * STAR_SPACING) / SKY_ROWS) + (scatter(slot + 7) % STAR_SPACING);
+      for (let slot = 0; slot * STAR_SPACING < width; slot += 1) {
+        const column = slot * STAR_SPACING + (scatter(slot + 7) % STAR_SPACING);
         if (column < width) cells[column] = star(theme, slot);
       }
     }
     const colors = paintBoat(theme);
-    for (const { column, glyph, part } of RIGGING[row] ?? []) {
-      cells[position + column] = theme.style(glyph, { fg: colors[part] });
+    for (const { column, glyph, part } of DECK) {
+      const forward = direction > 0;
+      cells[position + (forward ? column : HULL_WIDTH - 1 - column)] = theme.style(
+        forward ? glyph : MIRRORED[glyph],
+        { fg: colors[part] },
+      );
     }
     return cells;
   };
@@ -163,13 +160,8 @@ export function createShip(): Ship {
       const orb = night
         ? theme.style(MOON, { fg: blend(text, border, 0.25) })
         : theme.style(SUN, { fg: warning });
-      const sky = RIGGING.map((_, row) => skyRow(theme, width, row, night));
-      const [top = [], ...lower] = sky;
-      return [
-        `${top.slice(0, width - ORB_WIDTH).join("")}${orb} `,
-        ...lower.map((cells) => cells.join("")),
-        waterRow(theme, width),
-      ];
+      const sky = skyRow(theme, width, night).slice(0, width - ORB_WIDTH);
+      return [`${sky.join("")}${orb} `, waterRow(theme, width)];
     },
   };
 }

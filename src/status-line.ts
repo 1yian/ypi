@@ -13,8 +13,8 @@ import {
 
 const GAP = "   ";
 const SPARK_WIDTH = 8;
-const METER_WIDE = 24;
-const METER_NARROW = 10;
+const METER_WIDE = 10;
+const METER_NARROW = 6;
 const QUIET_BRANCHES = new Set(["main", "master", "detached", "HEAD"]);
 
 export interface ModelStatus {

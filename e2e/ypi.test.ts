@@ -781,11 +781,11 @@ void test("Pi isolated extension loading hides all tool calls in calm mode, sail
     await runner.emit({ type: "agent_start" });
     const sailing = editorRaw.render(90).map((line) => stripTerminalSequences(line));
     assert.deepEqual(
-      sailing.slice(0, 3).map((line) => line.slice(3, 10).trimEnd()),
-      ["   \u{1FB3F}", "  \u{E0BA}█\u{E0B8}", "\u{E0BE}█████\u{E0BC}"],
-      "the boat sails above the composer while the agent works",
+      sailing.slice(0, 2).map((line) => line.slice(3, 12)),
+      ["▄ \u{E0BA}\u{E0B8} \u{E0BA}\u{E0B8} \u{E0BA}", "\u{E0BE}███████\u{E0BC}"],
+      "a two-masted ship sails above the composer while the agent works",
     );
-    assert.match(sailing[3] ?? "", /^ ╭.*thinking.*0:0\d ─╮ $/u, "the box keeps its top edge");
+    assert.match(sailing[2] ?? "", /^ ╭.*thinking.*0:0\d ─╮ $/u, "the box keeps its top edge");
 
     queuedSteerText = "stop and do this instead";
     const queuedBottom = stripTerminalSequences(editorRaw.render(90).at(-1) ?? "");
