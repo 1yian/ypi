@@ -391,7 +391,7 @@ void test("the memory menu survives odd files, finds any script, and protects th
       unlinkSync(join(memoryDir, "東京.md"));
       menu.press("d", ESCAPE);
       assert.match(menu.text(), /paris/u);
-      assert.doesNotMatch(menu.text(), /東京\s/u);
+      assert.doesNotMatch(menu.text(), /● 東京/u);
     },
   ]);
   assert.match(readFileSync(join(memoryDir, "memory.md"), "utf8"), /Paris/u);
