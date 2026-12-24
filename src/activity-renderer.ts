@@ -7,6 +7,7 @@ export const ACTIVITY_TICK_MS = 65;
 const DWELL_STEPS = 3;
 const WAIT_NOTICE_MS = 4000;
 const DETACH_NOTICE_MS = 1500;
+const GRAPHEMES = new Intl.Segmenter();
 
 type ActivePhase = Exclude<ActivityPhase, "idle">;
 
@@ -67,14 +68,15 @@ function renderShimmer(text: string, tick: number, token: ForegroundToken, theme
   const primary = theme.colors[token];
   const base = blend(theme.colors.muted, primary, 0.38);
   const highlight = blend(primary, theme.colors.text, 0.58);
-  const sweep = ((tick * 0.44) % (text.length + 14)) - 4;
-  let output = "";
-  for (let i = 0; i < text.length; i += 1) {
-    const distance = i - sweep;
-    const glow = Math.exp(-(distance * distance) / 5.5);
-    output += theme.style(text[i] ?? "", { fg: blend(base, highlight, glow) });
-  }
-  return output;
+  const graphemes = [...GRAPHEMES.segment(text)];
+  const sweep = ((tick * 0.44) % (graphemes.length + 14)) - 4;
+  return graphemes
+    .map(({ segment }, index) => {
+      const distance = index - sweep;
+      const glow = Math.exp(-(distance * distance) / 5.5);
+      return theme.style(segment, { fg: blend(base, highlight, glow) });
+    })
+    .join("");
 }
 
 interface ActivityLabel {

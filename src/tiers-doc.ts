@@ -8,10 +8,11 @@ export const EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max
 type Effort = (typeof EFFORTS)[number];
 
 const TIER_NAME = /^[a-z][a-z0-9-]*$/u;
+const TIER_NAME_RULE = "use lowercase letters, digits and dashes";
 const ChainSchema = z.array(z.string().regex(/^[^/]+\/.+$/u, "expected provider/model")).min(1);
 
 const NamesSchema = z.array(z.string());
-const TierNameSchema = z.string().regex(TIER_NAME, "use lowercase letters, digits and dashes");
+const TierNameSchema = z.string().regex(TIER_NAME, TIER_NAME_RULE);
 const TierSchema = z.looseObject({ description: z.string().optional(), chain: ChainSchema });
 const AutoSchema = z.looseObject({
   tiers: NamesSchema.optional(),
@@ -45,7 +46,12 @@ const TiersDocSchema = z
     if (missing !== undefined) {
       ctx.addIssue({ code: "custom", message: `unknown tier ${missing}` });
     }
-    const undescribed = (doc.auto?.tiers ?? []).find(
+    if (doc.auto === undefined) return;
+    const candidates = doc.auto.tiers ?? [...known];
+    if (candidates.length === 0 && doc.auto.fallback === undefined) {
+      ctx.addIssue({ code: "custom", message: "auto needs at least one tier" });
+    }
+    const undescribed = candidates.find(
       (name) => (doc.tiers[name]?.description ?? "").length === 0,
     );
     if (undescribed !== undefined) {
@@ -83,19 +89,29 @@ export function parseTiers(text: string): TiersDoc {
   throw new Error(`${prefix}${issue?.message ?? "invalid"}`);
 }
 
-function formatTiers(doc: TiersDoc): string {
-  return `${JSON.stringify(doc, null, 2)}\n`;
-}
-
 export function loadTiers(path: string): TiersDoc | undefined {
   return existsSync(path) ? parseTiers(readFileSync(path, "utf8")) : undefined;
 }
 
-export function saveTiers(path: string, doc: TiersDoc): void {
+export function hasTier(doc: TiersDoc, name: string): boolean {
+  return name === "auto" ? doc.auto !== undefined : Object.hasOwn(doc.tiers, name);
+}
+
+export function checkedTiersText(doc: TiersDoc, inUse: string | undefined): string {
+  const text = `${JSON.stringify(doc, null, 2)}\n`;
+  const checked = parseTiers(text);
+  if (inUse !== undefined && !hasTier(checked, inUse)) {
+    throw new Error(`${inUse} is in use here, switch to another tier before removing it`);
+  }
+  return text;
+}
+
+export function saveTiers(path: string, doc: TiersDoc, inUse: string | undefined): string {
+  const text = checkedTiersText(doc, inUse);
   const target = existsSync(path) ? realpathSync(path) : path;
   const mode = existsSync(target) ? statSync(target).mode % 0o1000 : 0o600;
-  const checked = parseTiers(JSON.stringify(doc));
-  writePrivateFileAtomic(target, formatTiers(checked), mode);
+  writePrivateFileAtomic(target, text, mode);
+  return text;
 }
 
 function parseRung(spec: string): Rung {
@@ -166,11 +182,21 @@ export function withDescription(doc: TiersDoc, tier: string, description: string
   return { ...doc, tiers: { ...doc.tiers, [tier]: { ...current, description } } };
 }
 
-export function withNewTier(doc: TiersDoc, name: string, from: string): TiersDoc {
-  if (doc.tiers[name] !== undefined) throw new Error(`${name} already exists`);
-  if (!TIER_NAME.test(name)) throw new Error("use lowercase letters, digits and dashes");
+export function checkNewTierName(doc: TiersDoc, name: string): void {
+  if (name === "auto") throw new Error("auto is a reserved name");
+  if (hasTier(doc, name)) throw new Error(`${name} already exists`);
+  if (!TIER_NAME.test(name)) throw new Error(TIER_NAME_RULE);
+}
+
+export function withNewTier(
+  doc: TiersDoc,
+  name: string,
+  from: string,
+  description: string,
+): TiersDoc {
+  checkNewTierName(doc, name);
   const chain = [...(doc.tiers[from]?.chain ?? [])];
-  return parseTiers(JSON.stringify({ ...doc, tiers: { ...doc.tiers, [name]: { chain } } }));
+  return withDescription({ ...doc, tiers: { ...doc.tiers, [name]: { chain } } }, name, description);
 }
 
 export function withoutTier(doc: TiersDoc, name: string): TiersDoc {
@@ -180,12 +206,11 @@ export function withoutTier(doc: TiersDoc, name: string): TiersDoc {
     doc.auto === undefined
       ? undefined
       : { ...doc.auto, tiers: doc.auto.tiers?.filter((tier) => tier !== name) };
-  const next = {
+  return {
     ...trimmed,
     tiers: omit(doc.tiers, name),
     ...(auto === undefined ? {} : { auto }),
   };
-  return parseTiers(JSON.stringify(next));
 }
 
 export function withAutoToggled(doc: TiersDoc, name: string): TiersDoc {
@@ -194,7 +219,7 @@ export function withAutoToggled(doc: TiersDoc, name: string): TiersDoc {
   const tiers = current.includes(name)
     ? current.filter((tier) => tier !== name)
     : [...current, name];
-  return parseTiers(JSON.stringify({ ...doc, auto: { ...doc.auto, tiers } }));
+  return { ...doc, auto: { ...doc.auto, tiers } };
 }
 
 export function isAutoTier(doc: TiersDoc, name: string): boolean {
