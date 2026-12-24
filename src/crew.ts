@@ -148,7 +148,13 @@ function readAnswer(job: Job): Answer {
   if (path === undefined) return { text: "", problem: "it never started" };
   const lines = readFileSync(path, "utf8").trimEnd().split("\n");
   for (const line of lines.toReversed()) {
-    const parsed = SessionLineSchema.safeParse(JSON.parse(line));
+    let raw: unknown;
+    try {
+      raw = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const parsed = SessionLineSchema.safeParse(raw);
     if (!parsed.success) continue;
     const { content, stopReason, errorMessage } = parsed.data.message;
     const text = content
