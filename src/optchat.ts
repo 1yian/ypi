@@ -16,6 +16,7 @@ import {
 } from "./dream-store.ts";
 import { spawnDreamWorker } from "./dream-worker.ts";
 import { AUTO_MEMORY_PROFILE } from "./memory-prompts.ts";
+import { leaveThresholdToOptChat } from "./pi-compaction.ts";
 
 interface OptChatCapabilities {
   readonly connectedWindows?: boolean;
@@ -282,6 +283,8 @@ export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
       },
     ]);
   });
+
+  leaveThresholdToOptChat(() => optchatActive);
 
   const transientCustomTypes = [...new Set([...config.transientCustomTypes, "ypi-continue"])];
   const capabilities: OptChatCapabilities = {

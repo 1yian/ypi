@@ -1319,10 +1319,13 @@ void test("YPI_AUTO_EXIT shuts down unattended interactive turns and cancels on 
 
     state.isIdle = false;
     await runner.emit({ type: "agent_start" });
+    for (const handler of captured.terminalInputHandlers ?? []) {
+      handler("\u001B");
+    }
     state.isIdle = true;
     await runner.emit({ type: "agent_settled", aborted: true });
     await delay(90);
-    assert.equal(state.shutdowns, 0, "aborted turn must not trigger auto-exit");
+    assert.equal(state.shutdowns, 0, "a turn the operator stopped must not trigger auto-exit");
 
     uiCtx.setEditorText("wait check one more thing");
     state.isIdle = false;
@@ -1362,6 +1365,14 @@ void test("YPI_AUTO_EXIT shuts down unattended interactive turns and cancels on 
       1,
       "unattended turn must auto-exit cleanly despite focus/mouse ANSI events",
     );
+
+    await runner.emit({ type: "session_start", reason: "startup" });
+    state.isIdle = false;
+    await runner.emit({ type: "agent_start" });
+    state.isIdle = true;
+    await runner.emit({ type: "agent_settled", aborted: true });
+    await delay(90);
+    assert.equal(state.shutdowns, 2, "a turn that dies with nobody watching must still exit");
 
     await runner.emit({ type: "session_shutdown", reason: "quit" });
   } finally {

@@ -113,6 +113,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
   let view: string | undefined;
   let prompt = '';
   let runStarted = false;
+  let foldRequested = false;
   let settledAt: number | undefined;
   let sessionBase = 0;
   let contextTokens: number | undefined;
@@ -237,7 +238,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
       await old.memory.close(); await checkpoints;
     } finally {
       await old.memory.close(); await old.unlock(); active = undefined;
-      run = []; capped = 0; previous = []; logged = 0; keep = 0; view = undefined; runStarted = false; settledAt = undefined; sessionBase = 0; providerContextTokens = undefined; trailingContextChars = 0; contextTokens = undefined; receipts.clear(); prompt = ''; idle = () => true;
+      run = []; capped = 0; previous = []; logged = 0; keep = 0; view = undefined; runStarted = false; foldRequested = false; settledAt = undefined; sessionBase = 0; providerContextTokens = undefined; trailingContextChars = 0; contextTokens = undefined; receipts.clear(); prompt = ''; idle = () => true;
       untitle?.(); untitle = undefined; title.clear(); working = false;
     }
   };
@@ -673,7 +674,8 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
       const turnBudget = foldLimit !== undefined
         ? Math.max(0, foldLimit * charsPerToken() - view.length)
         : refreshBudget(ctx.model?.contextWindow, refreshFraction(a.config.refreshAt));
-      const refresh = refreshPoint(run, keep, turnBudget);
+      const refresh = refreshPoint(run, keep, turnBudget, foldRequested);
+      foldRequested = false;
       if (refresh) {
         const { cut, size } = refresh, began = Date.now();
         const detail = `${Math.round(size / 4000)}k`;
@@ -705,6 +707,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
   pi.on('cache_warming_decision', () => ({ action: 'stop' }));
   const foldNow = async (ctx: ExtensionContext, signal?: AbortSignal): Promise<void> => {
     if (!active) return;
+    if (runStarted) { foldRequested = true; return; }
     const a = required();
     const began = Date.now();
     const foldedTokens = Math.round((chars(run) + capped) / 4);
@@ -747,7 +750,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
   });
   pi.on('session_before_compact', async (event, ctx) => {
     if (!active) return;
-    await foldNow(ctx, event.signal);
+    if (event.reason !== 'threshold') await foldNow(ctx, event.signal);
     return { cancel: true };
   });
   const collectUsage = (ctx: ExtensionContext) => {
@@ -763,6 +766,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
     if (runStarted) pi.appendEntry(RUN_BOUNDARY, { state: 'end' });
     runStarted = false; settledAt = Date.now(); status(ctx);
     working = false; showTitle(ctx);
+    if (foldRequested) { foldRequested = false; await foldNow(ctx); }
     if (active) {
       const dir = active.dir;
       checkpoints = checkpoints.then(() => checkpoint(dir)).catch(error => ctx.ui.notify(`Local checkpoint failed: ${errorText(error)}`, 'error'));

@@ -50,7 +50,12 @@ const LayoutSchema = reply(z.object({ layout: PlacedPanesSchema }));
 const TabCreatedSchema = reply(z.object({ root_pane: PaneRef }));
 const PaneCreatedSchema = reply(z.object({ pane: PaneRef }));
 const BlockSchema = z.object({ type: z.string(), text: z.string().optional() });
-const AnswerSchema = z.object({ role: z.literal("assistant"), content: z.array(BlockSchema) });
+const AnswerSchema = z.object({
+  role: z.literal("assistant"),
+  content: z.array(BlockSchema),
+  stopReason: z.string().optional(),
+  errorMessage: z.string().optional(),
+});
 const SessionLineSchema = z.object({ message: AnswerSchema });
 
 interface Job {
@@ -119,21 +124,29 @@ function workerArgs(job: Job): string[] {
   return job.model === undefined ? args : [...args, "--model", job.model];
 }
 
-function readAnswer(sessionId: string): string {
+interface Answer {
+  readonly text: string;
+  readonly problem: string | undefined;
+}
+
+function readAnswer(sessionId: string): Answer {
   const [path] = globSync(
     join(resolveAgentDir(process.env), "sessions", "*", `*${sessionId}.jsonl`),
   );
-  if (path === undefined) return "";
+  if (path === undefined) return { text: "", problem: "it never started" };
   const lines = readFileSync(path, "utf8").trimEnd().split("\n");
   for (const line of lines.toReversed()) {
     const parsed = SessionLineSchema.safeParse(JSON.parse(line));
     if (!parsed.success) continue;
-    return parsed.data.message.content
+    const { content, stopReason, errorMessage } = parsed.data.message;
+    const text = content
       .flatMap((block) => (block.type === "text" ? [block.text ?? ""] : []))
       .join("\n")
       .trim();
+    const broken = stopReason === "aborted" || stopReason === "error";
+    return { text, problem: broken ? (errorMessage ?? stopReason) : undefined };
   }
-  return "";
+  return { text: "", problem: "it never answered" };
 }
 
 async function waitForFile(dir: string, name: string): Promise<string> {
@@ -213,7 +226,9 @@ export async function runSpawnCli(argv: readonly string[]): Promise<number> {
     process.env["HERDR_ENV"] === "1" ? process.env["HERDR_WORKSPACE_ID"] : undefined;
   const code = workspace === undefined ? runHeadless(job) : await runInHerdr(job, workspace);
   const answer = readAnswer(job.sessionId);
-  process.stdout.write(`\n${answer.length > 0 ? answer : "The worker gave no answer."}\n`);
-  if (code !== 0) process.stderr.write(`${job.name} stopped early (exit ${code}).\n`);
-  return code === 0 && answer.length === 0 ? 1 : code;
+  if (answer.text.length > 0) process.stdout.write(`\n${answer.text}\n`);
+  const problem = answer.problem ?? (code === 0 ? undefined : `exit ${code}`);
+  if (problem === undefined) return 0;
+  process.stderr.write(`${job.name} stopped early: ${problem} (session ${job.sessionId}).\n`);
+  return code === 0 ? 1 : code;
 }
