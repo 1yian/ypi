@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { z } from "zod";
-import { ensureMemoryDir, memoryDirPath } from "./auto-memory.ts";
+import { autoMemoryProfileDir, ensureMemoryDir, memoryDirPath } from "./auto-memory.ts";
 
 export const STALE_LOCK_MS = 2 * 60 * 60 * 1000;
 export const DEFAULT_DREAM_HOUR = 3;
@@ -69,15 +69,36 @@ export interface DreamStaging {
   readonly baselineAgentsMd: FileSnapshot | undefined;
 }
 
-export interface DreamMergeResult {
-  readonly added: readonly string[];
-  readonly updated: readonly string[];
-  readonly deleted: readonly string[];
-  readonly merged: readonly string[];
-  readonly deferred: readonly string[];
-  readonly agentsMdStatus: "unchanged" | "updated" | "merged" | "deferred";
-  readonly agentsMdDiff: string | undefined;
-}
+const DreamMergeSchema = z.object({
+  added: z.array(z.string()),
+  updated: z.array(z.string()),
+  deleted: z.array(z.string()),
+  merged: z.array(z.string()),
+  deferred: z.array(z.string()),
+  agentsMdStatus: z.enum(["unchanged", "updated", "merged", "deferred"]),
+  agentsMdDiff: z.string().optional(),
+});
+
+export type DreamMergeResult = z.infer<typeof DreamMergeSchema>;
+
+const DreamRunSchema = z.object({
+  runId: z.string().min(1),
+  profile: z.string(),
+  startedAt: z.string(),
+  finishedAt: z.string(),
+  durationMs: z.number(),
+  status: DreamStatusSchema,
+  model: z.string().optional(),
+  turns: z.number().optional(),
+  reviewFromId: z.number().optional(),
+  reviewToId: z.number().optional(),
+  totalMessages: z.number().optional(),
+  merge: DreamMergeSchema.optional(),
+  summary: z.string().optional(),
+  error: z.string().optional(),
+});
+
+export type DreamRunRecord = z.infer<typeof DreamRunSchema>;
 
 const ZOOM_PAGE_CHARS = 25_000;
 const UNBUILT_SUMMARY = "(not summarized yet: zoom it)";
@@ -111,23 +132,6 @@ export interface ReadOnlyOptChatSnapshot {
   readonly findFirstMessageSince: (cutoffMs: number) => number | undefined;
 }
 
-export interface DreamRunRecord {
-  readonly runId: string;
-  readonly profile: string;
-  readonly startedAt: string;
-  readonly finishedAt: string;
-  readonly durationMs: number;
-  readonly status: "ok" | "skipped" | "failed" | "aborted";
-  readonly model?: string;
-  readonly turns?: number;
-  readonly reviewFromId?: number;
-  readonly reviewToId?: number;
-  readonly totalMessages?: number;
-  readonly merge?: DreamMergeResult;
-  readonly summary?: string;
-  readonly error?: string;
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
@@ -152,11 +156,15 @@ function dreamStagingBasePath(profileDir: string): string {
   return resolve(dreamDirPath(profileDir), "staging");
 }
 
-export function writePrivateFileAtomic(filePath: string, content: string | Uint8Array): void {
+export function writePrivateFileAtomic(
+  filePath: string,
+  content: string | Uint8Array,
+  mode = 0o600,
+): void {
   const parent = dirname(filePath);
   mkdirSync(parent, { recursive: true, mode: 0o700 });
   const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  const fd = openSync(tempPath, "w+", 0o600);
+  const fd = openSync(tempPath, "w+", mode);
   try {
     writeFileSync(fd, content);
     fsyncSync(fd);
@@ -886,12 +894,32 @@ export function openReadOnlyOptChatMemory(profileDir: string): Promise<ReadOnlyO
   });
 }
 
-export function writeDreamRunLog(profileDir: string, record: DreamRunRecord): string {
-  const runsDir = dreamRunsDirPath(profileDir);
-  mkdirSync(runsDir, { recursive: true, mode: 0o700 });
-  const datePart = record.startedAt.slice(0, 10);
-  const logPath = resolve(runsDir, `${datePart}-${record.runId}.log`);
+export function writeDreamRun(profileDir: string, record: DreamRunRecord): string {
+  const name = `${record.startedAt.replaceAll(":", "-")}-${record.runId}.json`;
+  const path = resolve(dreamRunsDirPath(profileDir), name);
+  writePrivateFileAtomic(path, `${JSON.stringify(record, null, 2)}\n`);
+  return path;
+}
 
+export function readDreamRuns(profileDir: string): readonly DreamRunRecord[] {
+  const runsDir = dreamRunsDirPath(profileDir);
+  if (!existsSync(runsDir)) return [];
+  return readdirSync(runsDir)
+    .filter((name) => name.endsWith(".json"))
+    .toSorted()
+    .toReversed()
+    .flatMap((name) => {
+      try {
+        const raw: unknown = JSON.parse(readFileSync(resolve(runsDir, name), "utf8"));
+        const parsed = DreamRunSchema.safeParse(raw);
+        return parsed.success ? [parsed.data] : [];
+      } catch {
+        return [];
+      }
+    });
+}
+
+export function formatDreamRun(record: DreamRunRecord): string {
   const lines: string[] = [
     `runId: ${record.runId}`,
     `profile: ${record.profile}`,
@@ -927,26 +955,13 @@ export function writeDreamRunLog(profileDir: string, record: DreamRunRecord): st
     lines.push("", "agentsMdDiff:", record.merge.agentsMdDiff);
   }
 
-  writePrivateFileAtomic(logPath, `${lines.join("\n")}\n`);
-  return logPath;
+  return lines.join("\n");
 }
 
-export function readLatestDreamLog(
-  profileDir: string,
-): { readonly path: string; readonly content: string } | undefined {
-  const runsDir = dreamRunsDirPath(profileDir);
-  if (!existsSync(runsDir)) return undefined;
-  const files = readdirSync(runsDir)
-    .filter((name) => name.endsWith(".log"))
-    .toSorted();
-  const latest = files.at(-1);
-  if (latest === undefined) return undefined;
-  const path = resolve(runsDir, latest);
-  try {
-    return { path, content: readFileSync(path, "utf8") };
-  } catch {
-    return undefined;
-  }
+export function readDreamIndicator(): "running" | "failed" | undefined {
+  const profileDir = autoMemoryProfileDir();
+  if (readActiveDreamLock(profileDir) !== undefined) return "running";
+  return loadDreamState(profileDir).lastStatus === "failed" ? "failed" : undefined;
 }
 
 export function countMemoryFiles(profileDir: string): number {

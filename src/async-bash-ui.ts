@@ -4,7 +4,6 @@ import {
   matchesKey,
   stripTerminalSequences,
   Text,
-  truncateToWidth,
   visibleWidth,
   wrapTextWithAnsi,
   type Component,
@@ -13,8 +12,17 @@ import {
   type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import type { BackgroundReason, TaskSnapshot } from "./async-bash-manager.ts";
-
-type Theme = ExtensionContext["ui"]["theme"];
+import {
+  describeCommand,
+  fit,
+  oneLine,
+  pad,
+  renderPanel,
+  shortDuration,
+  spinnerFrame,
+  spread,
+  type Theme,
+} from "./visuals.ts";
 
 export const TASKS_OPEN_EVENT = "ypi:tasks-open";
 export const TASKS_BACKGROUND_FOREGROUND_EVENT = "ypi:tasks-background-foreground";
@@ -104,7 +112,7 @@ export function parseBackgroundedTaskDetails(
   return { id, reason, outputFile, remindAfterSeconds };
 }
 
-export function formatBackgroundReason(reason: BackgroundReason): string {
+function formatBackgroundReason(reason: BackgroundReason): string {
   if (reason === "timeout") return "backgrounded on timeout";
   if (reason === "user_input") return "backgrounded on input";
   return "backgrounded";
@@ -120,26 +128,6 @@ export function formatTaskDuration(ms: number): string {
     return `${hours}h${minutes < 10 ? "0" : ""}${minutes}m`;
   }
   return `${minutes}m${seconds < 10 ? "0" : ""}${seconds}s`;
-}
-
-function sanitizeLine(text: string): string {
-  return stripTerminalSequences(text).replaceAll(/\s+/gu, " ").trim();
-}
-
-function spread(left: string, right: string, width: number): string {
-  if (right.length === 0) return truncateToWidth(left, width, "…");
-  const rightW = visibleWidth(right);
-  if (rightW >= width) return truncateToWidth(right, width, "…");
-  const leftBudget = Math.max(0, width - rightW - 2);
-  const fittedLeft = truncateToWidth(left, leftBudget, "…");
-  const gap = Math.max(2, width - visibleWidth(fittedLeft) - rightW);
-  return `${fittedLeft}${" ".repeat(gap)}${right}`;
-}
-
-function padRightVisible(text: string, width: number): string {
-  const fitted = truncateToWidth(text, width, "…");
-  const pad = Math.max(0, width - visibleWidth(fitted));
-  return `${fitted}${" ".repeat(pad)}`;
 }
 
 function splitOutputLines(
@@ -160,17 +148,6 @@ function splitOutputLines(
     lines: rawLines.map((line) => stripTerminalSequences(line)),
     truncated,
   };
-}
-
-function latestOutputLine(rawText: string): string | undefined {
-  if (rawText.length === 0) return undefined;
-  const normalized = rawText.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
-  const lines = normalized.split("\n");
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const cleaned = sanitizeLine(lines[i] ?? "");
-    if (cleaned.length > 0) return cleaned;
-  }
-  return undefined;
 }
 
 function readLogTail(filePath: string): {
@@ -239,68 +216,38 @@ export function renderBackgroundedResult(
   return new Text(lines.join("\n"), 0, 0);
 }
 
+export function taskName(task: TaskSnapshot): string {
+  return task.title ?? describeCommand(task.command);
+}
+
 export interface WidgetStateProvider {
   readonly listTasks: () => readonly TaskSnapshot[];
-  readonly showForegroundHint: () => boolean;
   readonly isSelected?: () => boolean;
-  readonly getLiveOutput?: (id: string) => TaskLiveOutput | undefined;
   readonly onOpenTasks?: () => void;
-  readonly onBackgroundForeground?: () => void;
 }
 
-function renderSingleTaskSummary(
-  task: TaskSnapshot,
-  getLiveOutput: ((id: string) => TaskLiveOutput | undefined) | undefined,
-): string {
-  const live = getLiveOutput?.(task.id);
-  const tailLine = live !== undefined ? latestOutputLine(live.text) : undefined;
-  return tailLine ?? sanitizeLine(task.command);
-}
-
-function renderBackgroundStripLine(
-  runningBg: readonly TaskSnapshot[],
-  hasForegroundHint: boolean,
+function renderTaskChips(
+  tasks: readonly TaskSnapshot[],
   selected: boolean,
-  getLiveOutput: ((id: string) => TaskLiveOutput | undefined) | undefined,
   theme: Theme,
-  now: number,
-  inner: number,
+  width: number,
 ): string {
-  const noun = runningBg.length === 1 ? "background task" : "background tasks";
-  const hintSuffix = selected
-    ? "Enter inspect · ↑ back"
-    : hasForegroundHint
-      ? "ctrl+b background · ↓ to select"
-      : "↓ to select";
-
-  const only = runningBg.length === 1 ? runningBg[0] : undefined;
-  let runtime: string;
-  let detailText: string;
-  if (only !== undefined) {
-    runtime = formatTaskDuration(now - only.startedAt);
-    detailText = `· ${only.id} · ${renderSingleTaskSummary(only, getLiveOutput)}`;
-  } else {
-    const ids = runningBg
-      .slice(0, 3)
-      .map((t) => t.id)
-      .join(", ");
-    const overflow = runningBg.length > 3 ? ` +${runningBg.length - 3}` : "";
-    const oldestStart = Math.min(...runningBg.map((t) => t.startedAt));
-    runtime = formatTaskDuration(now - oldestStart);
-    detailText = `· ${ids}${overflow}`;
+  const now = Date.now();
+  const share = Math.floor(width / Math.min(3, tasks.length)) - 12;
+  const nameWidth = Math.max(12, Math.min(40, share));
+  let line = "";
+  for (const [index, task] of tasks.entries()) {
+    const name = theme.fg(selected ? "text" : "muted", fit(taskName(task), nameWidth));
+    const runtime = theme.fg("dim", shortDuration(now - task.startedAt));
+    const chip = `${theme.fg("accent", spinnerFrame(now))} ${name} ${runtime}`;
+    const next = line.length > 0 ? `${line}   ${chip}` : chip;
+    const left = tasks.length - index - 1;
+    if (visibleWidth(next) > width - (left > 0 ? 5 : 0)) {
+      return `${line} ${theme.fg("dim", `+${left + 1}`)}`;
+    }
+    line = next;
   }
-
-  const prefix = selected ? `${theme.fg("accent", "▸")} ` : "";
-  const label = selected
-    ? theme.bold(theme.fg("accent", `${runningBg.length} ${noun}`))
-    : theme.fg("muted", `${runningBg.length} ${noun}`);
-  const detailStyled = selected ? theme.fg("text", detailText) : theme.fg("dim", detailText);
-  const left = `${prefix}${theme.fg("accent", "●")} ${label} ${detailStyled}`;
-  const right = selected
-    ? theme.fg("muted", `${runtime} · ${hintSuffix}`)
-    : theme.fg("dim", `${runtime} · ${hintSuffix}`);
-  const content = spread(left, right, inner);
-  return selected ? theme.bg("selectedBg", padRightVisible(content, inner)) : content;
+  return line;
 }
 
 export function createTasksStatusWidget(
@@ -314,9 +261,7 @@ export function createTasksStatusWidget(
   timer.unref();
 
   return {
-    invalidate() {
-      return undefined;
-    },
+    invalidate: () => undefined,
     dispose() {
       clearInterval(timer);
     },
@@ -324,54 +269,19 @@ export function createTasksStatusWidget(
       if (event.button !== "left") return undefined;
       if (event.type === "press") return { handled: true, render: false };
       if (event.type !== "click") return undefined;
-      const tasks = provider.listTasks();
-      const hasBg = tasks.some((t) => t.mode === "background" && t.status === "running");
-      if (hasBg) {
-        provider.onOpenTasks?.();
-        return { handled: true };
-      }
-      const hasFg =
-        provider.showForegroundHint() &&
-        tasks.some((t) => t.mode === "foreground" && t.status === "running");
-      if (hasFg) {
-        provider.onBackgroundForeground?.();
-        return { handled: true };
-      }
-      return undefined;
+      provider.onOpenTasks?.();
+      return { handled: true };
     },
     render(width: number): string[] {
-      if (width <= 0) return [];
-      const tasks = provider.listTasks();
-      const runningBg = tasks.filter((t) => t.mode === "background" && t.status === "running");
-      const runningFg = provider.showForegroundHint()
-        ? tasks.filter((t) => t.mode === "foreground" && t.status === "running")
-        : [];
-      if (runningBg.length === 0 && runningFg.length === 0) return [];
-
-      const margin = width >= 24 ? " " : "";
-      const inner = Math.max(1, width - margin.length * 2);
-      const now = Date.now();
-
-      if (runningBg.length === 0) {
-        const fg = runningFg[0];
-        if (fg === undefined) return [];
-        const runtime = formatTaskDuration(now - fg.startedAt);
-        const cmd = sanitizeLine(fg.command);
-        const left = `${theme.fg("warning", "◐")} ${theme.fg("muted", "bash running")} ${theme.fg("dim", `· ${cmd}`)}`;
-        const right = theme.fg("dim", `${runtime} · ctrl+b to background`);
-        return [`${margin}${spread(left, right, inner)}`];
-      }
-
-      const row = renderBackgroundStripLine(
-        runningBg,
-        runningFg.length > 0,
-        provider.isSelected?.() === true,
-        provider.getLiveOutput,
-        theme,
-        now,
-        inner,
-      );
-      return [`${margin}${row}`];
+      const running = provider
+        .listTasks()
+        .filter((task) => task.mode === "background" && task.status === "running");
+      if (width <= 0 || running.length === 0) return [];
+      const selected = provider.isSelected?.() === true;
+      const inner = Math.max(1, width - 4);
+      const chips = renderTaskChips(running, selected, theme, inner);
+      if (!selected) return [`  ${chips}`];
+      return [` ${theme.bg("selectedBg", ` ${spread(chips, theme.fg("dim", "⏎"), inner)} `)}`];
     },
   };
 }
@@ -421,6 +331,13 @@ export interface TasksPanelOptions {
   readonly subscribeOutput?: (listener: (taskId: string) => void) => () => void;
 }
 
+interface PanelContent {
+  readonly header: string;
+  readonly badge?: string;
+  readonly body: readonly string[];
+  readonly footer: string;
+}
+
 class TasksPanel implements Component {
   public readonly capturesViewportInput = true;
 
@@ -440,7 +357,7 @@ class TasksPanel implements Component {
   private selectedId: string | undefined;
   private listOffset = 0;
   private visibleRowIds: string[] = [];
-  private listRowStartY = 3;
+  private listRowStartY = 2;
   private confirmStopId: string | undefined;
   private notice: string | undefined;
   private scrollTop = 0;
@@ -722,17 +639,9 @@ class TasksPanel implements Component {
   private renderLivePreview(task: TaskSnapshot, inner: number): string[] {
     const tail = this.readCachedOutput(task);
     const wrapped = wrapOutputLines(tail.lines, false, inner, this.theme);
-    const badge =
-      task.status === "running"
-        ? this.theme.fg("success", "● live")
-        : this.theme.fg("dim", statusText(task));
-    const label = this.theme.fg("dim", `── Output · ${task.id} ──`);
-    const heading = spread(label, badge, inner);
-    if (wrapped.length === 0) {
-      return ["", heading, this.theme.fg("dim", "(waiting for output…)")];
-    }
-    const preview = wrapped.slice(-LIST_PREVIEW_LINES);
-    return ["", heading, ...preview];
+    const rule = this.theme.fg("border", "─".repeat(inner));
+    if (wrapped.length === 0) return ["", rule, this.theme.fg("dim", "…")];
+    return ["", rule, ...wrapped.slice(-LIST_PREVIEW_LINES)];
   }
 
   private renderListView(
@@ -741,18 +650,15 @@ class TasksPanel implements Component {
     selected: TaskSnapshot | undefined,
     inner: number,
     now: number,
-  ): { readonly header: string; readonly body: readonly string[]; readonly footer: string } {
-    const runningCount = tasks.filter((t) => t.status === "running").length;
-    const title = this.theme.bold(this.theme.fg("accent", "Background tasks"));
-    const stats = this.theme.fg("dim", `${runningCount} running · ${tasks.length} total`);
-    const header = spread(title, stats, inner);
+  ): PanelContent {
+    const header = this.theme.bold(this.theme.fg("accent", "tasks"));
 
     if (tasks.length === 0) {
       this.visibleRowIds = [];
       return {
         header,
-        body: [this.theme.fg("muted", "No background tasks in this session.")],
-        footer: this.theme.fg("dim", "Esc close"),
+        body: [this.theme.fg("dim", "none")],
+        footer: "esc",
       };
     }
 
@@ -770,22 +676,17 @@ class TasksPanel implements Component {
 
     const slice = tasks.slice(this.listOffset, this.listOffset + visibleRows);
     this.visibleRowIds = slice.map((t) => t.id);
-    this.listRowStartY = 3;
+    this.listRowStartY = 2;
 
     const rows = slice.map((task, idx) => {
       const isSelected = this.listOffset + idx === selectedIndex;
-      const pointer = isSelected ? this.theme.fg("accent", "›") : " ";
       const glyph = statusGlyph(task, this.theme);
-      const idText = isSelected
-        ? this.theme.bold(this.theme.fg("accent", task.id))
-        : this.theme.fg("muted", task.id);
       const runtime = formatTaskDuration((task.endedAt ?? now) - task.startedAt);
-      const right = this.theme.fg("dim", `${statusText(task).padStart(7)}  ${runtime.padStart(6)}`);
-      const cmd = sanitizeLine(task.command);
-      const cmdStyled = isSelected ? this.theme.fg("text", cmd) : this.theme.fg("muted", cmd);
-      const left = `${pointer} ${glyph} ${idText}  ${cmdStyled}`;
+      const right = this.theme.fg("dim", `${runtime} `);
+      const name = this.theme.fg(isSelected ? "text" : "muted", taskName(task));
+      const left = ` ${glyph} ${name}`;
       const row = spread(left, right, inner);
-      return isSelected ? this.theme.bg("selectedBg", padRightVisible(row, inner)) : row;
+      return isSelected ? this.theme.bg("selectedBg", pad(row, inner)) : row;
     });
 
     const preview = selected !== undefined ? this.renderLivePreview(selected, inner) : [];
@@ -797,14 +698,19 @@ class TasksPanel implements Component {
     task: TaskSnapshot | undefined,
     inner: number,
     now: number,
-  ): { readonly header: string; readonly body: readonly string[]; readonly footer: string } {
+  ): PanelContent {
     if (task === undefined) {
       this.view = "list";
       return this.renderListView([], -1, undefined, inner, now);
     }
 
     const runtime = formatTaskDuration((task.endedAt ?? now) - task.startedAt);
-    const title = `${statusGlyph(task, this.theme)} ${this.theme.bold(this.theme.fg("accent", `Task ${task.id}`))} ${this.theme.fg("dim", `· ${statusText(task)} · ${runtime}`)}`;
+    const state = ` · ${statusText(task)} · ${runtime}`;
+    const name = this.theme.fg(
+      "accent",
+      fit(taskName(task), Math.max(8, inner - state.length - 24)),
+    );
+    const title = `${statusGlyph(task, this.theme)} ${this.theme.bold(name)}${this.theme.fg("dim", state)}`;
 
     const tail = this.readCachedOutput(task);
     const wrapped = wrapOutputLines(tail.lines, tail.truncated, inner, this.theme);
@@ -820,18 +726,9 @@ class TasksPanel implements Component {
     const start = this.followTail ? maxOffset : Math.max(0, Math.min(maxOffset, this.scrollTop));
     this.scrollTop = start;
     const end = Math.min(wrapped.length, start + viewport);
-    const scrollBadge =
-      wrapped.length === 0
-        ? task.status === "running"
-          ? this.theme.fg("success", "● live")
-          : ""
-        : this.followTail
-          ? task.status === "running"
-            ? this.theme.fg("success", "● live")
-            : this.theme.fg("dim", "following")
-          : this.theme.fg("dim", `lines ${start + 1}-${end}/${wrapped.length}`);
-
-    const header = spread(title, scrollBadge, inner);
+    const badge = this.followTail
+      ? ""
+      : this.theme.fg("dim", `${start + 1}-${end} of ${wrapped.length}`);
     const remindPart =
       task.status === "running"
         ? task.remindAfterSeconds === null
@@ -839,51 +736,32 @@ class TasksPanel implements Component {
           : ` · remind ${task.remindAfterSeconds}s`
         : "";
     const metaLines = [
-      truncateToWidth(this.theme.fg("muted", `$ ${sanitizeLine(task.command)}`), inner, "…"),
-      truncateToWidth(this.theme.fg("dim", `${task.outputFile}${remindPart}`), inner, "…"),
+      fit(this.theme.fg("muted", `$ ${oneLine(task.command)}`), inner),
+      fit(this.theme.fg("dim", `${task.outputFile}${remindPart}`), inner),
       "",
     ];
     const outputLines =
-      wrapped.length === 0
-        ? [this.theme.fg("dim", "(waiting for output…)")]
-        : wrapped.slice(start, end);
+      wrapped.length === 0 ? [this.theme.fg("dim", "…")] : wrapped.slice(start, end);
 
     const footer = this.renderFooterHint(task, "detail");
     return {
-      header,
+      header: title,
+      badge,
       body: [...metaLines, ...outputLines],
       footer,
     };
   }
 
   private renderFooterHint(task: TaskSnapshot | undefined, mode: "list" | "detail"): string {
-    if (this.confirmStopId !== undefined) {
-      return this.theme.fg(
-        "warning",
-        `Press k again to stop task ${this.confirmStopId} · Esc cancel`,
-      );
-    }
-    if (this.notice !== undefined) {
-      return this.theme.fg("muted", this.notice);
-    }
-    const canStop = task?.status === "running";
-    if (mode === "detail") {
-      return this.theme.fg(
-        "dim",
-        canStop ? "↑↓/wheel scroll · k stop · ←/Esc back" : "↑↓/wheel scroll · ←/Esc back",
-      );
-    }
-    return this.theme.fg(
-      "dim",
-      canStop
-        ? "↑↓ select · Enter full output · k stop · Esc close"
-        : "↑↓ select · Enter full output · Esc close",
-    );
+    if (this.confirmStopId !== undefined) return this.theme.fg("warning", "k again to stop");
+    if (this.notice !== undefined) return this.theme.fg("muted", this.notice);
+    const stop = task?.status === "running" ? "k stop  " : "";
+    return mode === "detail" ? `↑↓ scroll  ${stop}← back` : `⏎ output  ${stop}esc`;
   }
 
   public render(width: number): string[] {
     if (width <= 0) return [];
-    const inner = Math.max(1, width - 2);
+    const inner = Math.max(1, width - 4);
     const now = Date.now();
     const tasks = this.tasks();
     const { index, task } = this.resolveSelected(tasks);
@@ -892,11 +770,16 @@ class TasksPanel implements Component {
         ? this.renderDetailView(task, inner, now)
         : this.renderListView(tasks, index, task, inner, now);
 
-    const rule = this.theme.fg("border", "─".repeat(width));
-    const lines = [content.header, "", ...content.body, "", content.footer].map((line) =>
-      truncateToWidth(` ${line}`, width, "…"),
+    return renderPanel(
+      this.theme,
+      {
+        title: content.header,
+        badge: content.badge ?? "",
+        body: ["", ...content.body, ""],
+        keys: content.footer,
+      },
+      width,
     );
-    return [rule, ...lines, rule];
   }
 }
 

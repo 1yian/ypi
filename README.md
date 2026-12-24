@@ -7,10 +7,11 @@ A user-agnostic, provider-agnostic [Pi](https://pi.dev) harness bundle packaging
 - **`@ff-labs/pi-fff`** - fast git-aware fuzzy file finder and grep.
 - **OptChat (`src/optchat.ts`)** - fold-mode session memory (`pi-optchat` 0.9.0 with fold-mode compaction and router-aware prompt cache marks) with a configurable compactor model or tier.
 - **`ypi` + `ypi-light` themes (`themes/`)** - obsidian-ink dark palette with electric mint, soft violet, sky blue, amber, and coral accents designed to look sharp both in `herdr` and default terminals, plus a matching light theme for automatic light/dark switching.
-- **Refined TUI (`src/tui.ts`)** - OpenCode / OMP-inspired uniform left-rail composer (`╭`/`│`/`╰`), compact startup header, single-line collapsed tool rows, live Knight Rider luminous scanner with phase shimmer (`thinking`, `working`, `waiting for command`, `compacting`), and responsive 2-row telemetry footer with `pi-tiers` route display, visual context bar, token totals, cache rate, cost, and live `tok/s`.
+- **TUI (`src/tui.ts`)** - framed composer whose top edge says what the agent is doing (`thinking`, `writing`, `running`, `remembering`, `waiting on <provider>`) and whose bottom edge is the context bar; finished tool calls collapse into one clickable line per batch while running and failed calls stay visible; a one-line status bar with profile or folder, `tok/s`, cache hit rate (CHR), cost, tier, model, and effort. Problems, side branches, and background jobs only appear when there is something to say.
+- **Menus (`src/hub.ts`)** - `/dream`, `/memory`, and `/tiers` (or `/ypi`) open one overlay: what each night's dream changed and whether it worked, a searchable memory browser and editor, and a full tier editor for chains, effort, order, `auto`, and per-folder rules.
 - **Generation timeout (`src/generation-timeout.ts`)** - lets a model stay silent for up to 30 minutes mid-response (for example while Gemini writes one large tool call, which it does not stream) instead of Pi cutting the stream after its default 5 minute idle timeout and retrying the same request forever. An explicit `httpIdleTimeoutMs` in Pi settings always wins.
-- **Async Bash (`src/async-bash.ts`)** - extends Pi's `bash` tool with automatic backgrounding on foreground timeout (default 30s, max 600s) or new user input, explicit `run_in_background`, `ctrl+b` foreground backgrounding, recurring `remind_after` reminders (default 30m, max 24h, or `null` to disable), event-driven completion/failure notifications, the `task` management tool, and a Claude Code-style below-editor task strip (`↓` to select or click) with real-time streaming `/tasks` output inspection.
-- **Calm Mode (`src/calm.ts`)** - `/calm` toggle (`on` / `off` / `status`) that hides all tool calls (including expanded rows) and collapsed thinking labels, and softens the composer rail and activity scanner into a serene zen presentation.
+- **Async Bash (`src/async-bash.ts`)** - extends Pi's `bash` tool with automatic backgrounding on foreground timeout (default 30s, max 600s) or new user input, explicit `run_in_background`, `ctrl+b` foreground backgrounding, recurring `remind_after` reminders (default 30m, max 24h, or `null` to disable), event-driven completion/failure notifications, the `task` management tool, and a below-editor strip of running jobs (`↓` or click to open) with live `/tasks` output.
+- **Calm Mode (`src/calm.ts`)** - `/calm` hides tool calls and puts a small ship on the water above the composer.
 
 No hardcoded user paths, no hardcoded providers, no orchestrator coupling. Bring your own providers, tiers, and model credentials.
 
@@ -54,14 +55,14 @@ For automatic terminal light/dark switching, set `"theme": "ypi-light/ypi"` (or 
 
 ## Configure tiers
 
-Copy `templates/tiers.example.json` to `~/.pi/agent/tiers.json` and edit the provider/model chains for whatever providers you authenticate with Pi (`anthropic`, `openai`, `openai-codex`, `google`, `openrouter`, etc.).
+Copy `templates/tiers.example.json` to `~/.pi/agent/tiers.json` and edit the provider/model chains for whatever providers you authenticate with Pi (`anthropic`, `openai`, `openai-codex`, `google`, `openrouter`, etc.), by hand or with `/tiers`.
 
 ## OptChat & `/compact` (enabled by default)
 
 OptChat fold-mode memory is **on by default** in `ypi`:
 
 - **Default compactor:** `tier/compact` (`thinking: "low"`), falling back cleanly to the session's active model if no `compact` tier is configured.
-- **Auto-fold:** keeps prompt caches warm across turns and auto-folds at **256k tokens or the model's context limit, whichever is lower**, or when the prompt cache expires (`foldOnCacheExpiry: true`).
+- **Auto-fold:** keeps prompt caches warm across turns and auto-folds at **the model's context limit** (measured with the provider's own token count, leaving room for one answer), or when the prompt cache expires (`foldOnCacheExpiry: true`).
 - **Immediate `/compact`:** running `/compact` immediately flushes and settles the current conversation into OptChat's zoomable memory tree using the configured compactor and resets the active prompt window.
 - **Zero lock collisions:** each session automatically binds to its own session-scoped OptChat profile under `~/.pi/agent/ypi/optchat/profiles/` (persisted across `ypi -c` / `ypi -r`, cleaned up on exit for `--no-session`). Pass `--optchat-profile <name>` or set `YPI_OPTCHAT_PROFILE=<name>` to open a named persistent profile.
 - **Memory-only (no subagent chrome):** OptChat's background subagents (`spawn` / `tell` / `models`), below-editor Agents/Usage/Activity inspector bar, and `f6` shortcut are disabled in `ypi` so you only get fold-mode memory (`zoom`, `date`, `/compact`, `/fold`).
@@ -77,20 +78,19 @@ To pin a persistent named profile (for example, a long-lived assistant) or custo
   "compactorModel": "compact",
   "thinking": "low",
   "mode": "fold",
-  "foldTokens": 256000,
   "foldOnCacheExpiry": true
 }
 ```
 
-Set `"enabled": false` or `YPI_OPTCHAT=0` to disable OptChat.
+Set `"foldTokens"` to fold earlier than the model limit. Set `"enabled": false` or `YPI_OPTCHAT=0` to disable OptChat.
 
 ## Calm mode
 
 Run `/calm` inside Pi to toggle zen focus mode (persisted to `~/.pi/agent/ypi-calm`, overridable via `YPI_CALM_FILE`):
 
-- Hides all tool execution rows (including expanded views, while keeping everything in LLM context and `/export`) and hides collapsed thinking labels.
-- Shifts the composer rail and OpenCode-style top-rail luminous scanner to a slower, softer twilight breath with a right-aligned `☾ calm` indicator that never clips at any width.
-- Toggle back anytime with `/calm` (or `/calm off`) quietly (no chat spam) to immediately reveal every tool row in the transcript.
+- Hides all tool execution rows, including expanded ones, while keeping everything in LLM context and `/export`.
+- Replaces the composer's top edge with a ship that sails while the agent works and stays at anchor when it is idle. The sky follows your local time.
+- `/calm` again brings every tool row back.
 
 ## Composer shortcuts & worker mode
 

@@ -3,8 +3,9 @@ import {
   type BashToolDetails,
   type ExtensionAPI,
   type ExtensionContext,
+  type MessageRenderer,
 } from "@earendil-works/pi-coding-agent";
-import { Box, Text } from "@earendil-works/pi-tui";
+import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { OPTCHAT_COMPACTING_EVENT, parseCompactingEvent } from "./activity.ts";
 import {
@@ -15,6 +16,7 @@ import {
 import {
   createTasksStatusWidget,
   formatTaskDuration,
+  taskName,
   parseBackgroundedTaskDetails,
   parseTasksBarSelectEvent,
   renderBackgroundedResult,
@@ -26,8 +28,8 @@ import {
   TASKS_WIDGET_KEY,
   type BackgroundedTaskDetails,
 } from "./async-bash-ui.ts";
+import { describeCommand, fit, shortDuration } from "./visuals.ts";
 
-const FOREGROUND_HINT_DELAY_MS = 1500;
 const WIDGET_OUTPUT_RENDER_THROTTLE_MS = 100;
 
 export const TASK_NOTIFICATION_CUSTOM_TYPE = "ypi-task-notification";
@@ -60,6 +62,12 @@ const remindAfterUnionSchema = tUnion([remindAfterNumberSchema, tNull()], {
 
 const bashParamsSchema = tObject({
   command: tString({ description: "Shell command to execute" }),
+  title: tOptional(
+    tString({
+      description:
+        "Plain name for this work in 2 to 5 words, such as 'nightly backup'. Shown to the user while it runs. Always set it when run_in_background is true.",
+    }),
+  ),
   timeout: tOptional(
     tNumber({
       description:
@@ -91,6 +99,8 @@ const taskParamsSchema = tObject({
 interface NotificationMessageDetails {
   readonly kind: TaskNotification["kind"];
   readonly taskId: string;
+  readonly title: string;
+  readonly runtimeMs: number;
   readonly status: TaskSnapshot["status"];
   readonly command: string;
   readonly exitCode: number | undefined;
@@ -156,6 +166,36 @@ function isNotificationDetails(value: unknown): value is NotificationMessageDeta
   );
 }
 
+const renderNotification: MessageRenderer<NotificationMessageDetails> = (
+  message,
+  options,
+  theme,
+) => {
+  const details = isNotificationDetails(message.details) ? message.details : undefined;
+  const failed = details?.status === "failed";
+  const glyph =
+    details?.kind === "reminder"
+      ? theme.fg("accent", "●")
+      : failed
+        ? theme.fg("error", "✗")
+        : theme.fg("success", "✓");
+  const title = details?.title ?? describeCommand(details?.command ?? "background task");
+  const runtime =
+    details?.runtimeMs === undefined
+      ? ""
+      : theme.fg("dim", `  ${shortDuration(details.runtimeMs)}`);
+  const exit =
+    failed && details.exitCode !== undefined ? theme.fg("error", `  exit ${details.exitCode}`) : "";
+  const line = ` ${glyph} ${theme.fg(failed ? "text" : "muted", title)}${runtime}${exit}`;
+  const output = typeof message.content === "string" ? message.content : "";
+  return {
+    invalidate: () => undefined,
+    render: (width) => [
+      fit(line, width),
+      ...(options.expanded ? new Text(theme.fg("toolOutput", output), 1, 0).render(width) : []),
+    ],
+  };
+};
 export default function ypiAsyncBash(pi: ExtensionAPI): void {
   let activeCtx: ExtensionContext | undefined;
   let piCompacting = false;
@@ -163,8 +203,6 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
   let panelOpen = false;
   let barSelected = false;
   let widgetMounted = false;
-  let foregroundHintVisible = false;
-  let foregroundHintTimer: ReturnType<typeof setTimeout> | undefined;
   let widgetOutputRenderTimer: ReturnType<typeof setTimeout> | undefined;
   let lastWidgetOutputRenderAt = 0;
   let requestWidgetRender: (() => void) | undefined;
@@ -172,13 +210,6 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
   const deferredNotifications: TaskNotification[] = [];
 
   const isCompacting = (): boolean => piCompacting || optchatCompacting;
-
-  const clearForegroundHintTimer = (): void => {
-    if (foregroundHintTimer !== undefined) {
-      clearTimeout(foregroundHintTimer);
-      foregroundHintTimer = undefined;
-    }
-  };
 
   const clearWidgetOutputRenderTimer = (): void => {
     if (widgetOutputRenderTimer !== undefined) {
@@ -215,6 +246,8 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
     const details: NotificationMessageDetails = {
       kind: notification.kind,
       taskId: notification.task.id,
+      title: taskName(notification.task),
+      runtimeMs: (notification.task.endedAt ?? Date.now()) - notification.task.startedAt,
       status: notification.task.status,
       command: notification.task.command,
       exitCode: notification.task.exitCode,
@@ -278,7 +311,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
     if (activeCtx?.hasUI !== true) return;
     const tasks = manager.listTasks();
     const runningBg = tasks.some((t) => t.mode === "background" && t.status === "running");
-    const shouldMount = !panelOpen && (runningBg || foregroundHintVisible);
+    const shouldMount = !panelOpen && runningBg;
     if (shouldMount) {
       if (!widgetMounted) {
         widgetMounted = true;
@@ -291,17 +324,10 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
             const widget = createTasksStatusWidget(
               {
                 listTasks: () => manager.listTasks(),
-                showForegroundHint: () => foregroundHintVisible,
                 isSelected: () => barSelected,
-                getLiveOutput: (id) => manager.getTaskLiveOutput(id),
                 onOpenTasks: () => {
                   if (activeCtx !== undefined) {
                     void uiSync.openPanel?.(activeCtx);
-                  }
-                },
-                onBackgroundForeground: () => {
-                  if (manager.hasForegroundTasks()) {
-                    manager.backgroundForegroundTasks("user_input");
                   }
                 },
               },
@@ -351,22 +377,6 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
       total: tasks.length,
     });
 
-    if (runningForeground > 0) {
-      if (!foregroundHintVisible && foregroundHintTimer === undefined) {
-        foregroundHintTimer = setTimeout(() => {
-          foregroundHintTimer = undefined;
-          if (manager.hasForegroundTasks()) {
-            foregroundHintVisible = true;
-            syncWidget();
-          }
-        }, FOREGROUND_HINT_DELAY_MS);
-        foregroundHintTimer.unref();
-      }
-    } else {
-      clearForegroundHintTimer();
-      foregroundHintVisible = false;
-    }
-
     syncWidget();
   };
 
@@ -411,40 +421,8 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
 
   const baseBash = createBashToolDefinition(process.cwd());
 
-  pi.registerMessageRenderer<NotificationMessageDetails>(
-    TASK_NOTIFICATION_CUSTOM_TYPE,
-    (message, options, theme) => {
-      const box = new Box(1, 0, (text) => theme.bg("customMessageBg", text));
-      const details = isNotificationDetails(message.details) ? message.details : undefined;
-      const badge =
-        details?.status === "completed"
-          ? theme.fg("success", `task ${details.taskId} completed`)
-          : theme.fg("error", `task ${details?.taskId ?? ""} failed`);
-      const exitSuffix =
-        details?.exitCode !== undefined ? theme.fg("dim", ` (exit ${details.exitCode})`) : "";
-      const cmdSuffix = details !== undefined ? theme.fg("muted", ` · ${details.command}`) : "";
-      box.addChild(new Text(`${badge}${exitSuffix}${cmdSuffix}`, 0, 0));
-      if (options.expanded && typeof message.content === "string") {
-        box.addChild(new Text(theme.fg("toolOutput", message.content), 0, 0));
-      }
-      return box;
-    },
-  );
-
-  pi.registerMessageRenderer<NotificationMessageDetails>(
-    TASK_REMINDER_CUSTOM_TYPE,
-    (message, options, theme) => {
-      const box = new Box(1, 0, (text) => theme.bg("customMessageBg", text));
-      const details = isNotificationDetails(message.details) ? message.details : undefined;
-      const badge = theme.fg("warning", `task ${details?.taskId ?? ""} still running`);
-      const cmdSuffix = details !== undefined ? theme.fg("muted", ` · ${details.command}`) : "";
-      box.addChild(new Text(`${badge}${cmdSuffix}`, 0, 0));
-      if (options.expanded && typeof message.content === "string") {
-        box.addChild(new Text(theme.fg("toolOutput", message.content), 0, 0));
-      }
-      return box;
-    },
-  );
+  pi.registerMessageRenderer(TASK_NOTIFICATION_CUSTOM_TYPE, renderNotification);
+  pi.registerMessageRenderer(TASK_REMINDER_CUSTOM_TYPE, renderNotification);
 
   type AsyncBashToolDetails = BashToolDetails & {
     readonly backgroundedTask?: BackgroundedTaskDetails;
@@ -496,6 +474,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
         command: resolvedCommand,
         cwd: ctx.cwd,
         env,
+        ...(params.title !== undefined ? { title: params.title } : {}),
         ...(settings.shellPath !== undefined ? { shellPath: settings.shellPath } : {}),
         ...(params.timeout !== undefined ? { timeout: params.timeout } : {}),
         ...(params.run_in_background !== undefined
@@ -618,9 +597,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
     panelOpen = false;
     barSelected = false;
     widgetMounted = false;
-    clearForegroundHintTimer();
     clearWidgetOutputRenderTimer();
-    foregroundHintVisible = false;
     syncTasksUi();
   });
 
@@ -680,9 +657,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
   pi.on("session_shutdown", () => {
     deferredNotifications.length = 0;
     outputListeners.clear();
-    clearForegroundHintTimer();
     clearWidgetOutputRenderTimer();
-    foregroundHintVisible = false;
     panelOpen = false;
     barSelected = false;
     manager.shutdown();

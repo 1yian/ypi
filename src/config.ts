@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
 
-const DEFAULT_FOLD_TOKENS = 256_000;
+const MODEL_CONTEXT_LIMIT = Number.POSITIVE_INFINITY;
 const DEFAULT_COMPACTOR_PROVIDER = "tier";
 const DEFAULT_COMPACTOR_MODEL = "compact";
 const DEFAULT_DREAM_HOUR = 3;
@@ -67,7 +67,7 @@ export interface ResolvedOptChatConfig {
   readonly dream: ResolvedDreamConfig;
 }
 
-function resolveAgentDir(env: NodeJS.ProcessEnv): string {
+export function resolveAgentDir(env: NodeJS.ProcessEnv): string {
   const configured = env["PI_CODING_AGENT_DIR"]?.trim();
   if (configured !== undefined && configured.length > 0) {
     return resolve(configured.replace(/^~(?=\/|$)/u, homedir()));
@@ -170,7 +170,7 @@ export function loadOptChatConfig(
       compactorProvider: DEFAULT_COMPACTOR_PROVIDER,
       compactorModel: DEFAULT_COMPACTOR_MODEL,
       thinking: "low",
-      foldTokens: DEFAULT_FOLD_TOKENS,
+      foldTokens: MODEL_CONTEXT_LIMIT,
       foldOnCacheExpiry: true,
       viewBudget: undefined,
       transientCustomTypes: [],
@@ -193,10 +193,17 @@ export function loadOptChatConfig(
     compactorProvider: parsed.compactorProvider ?? DEFAULT_COMPACTOR_PROVIDER,
     compactorModel: parsed.compactorModel ?? DEFAULT_COMPACTOR_MODEL,
     thinking: parsed.thinking,
-    foldTokens: parsed.mode === "fold" ? (parsed.foldTokens ?? DEFAULT_FOLD_TOKENS) : undefined,
+    foldTokens: parsed.mode === "fold" ? (parsed.foldTokens ?? MODEL_CONTEXT_LIMIT) : undefined,
     foldOnCacheExpiry: parsed.foldOnCacheExpiry,
     viewBudget: parsed.viewBudget,
     transientCustomTypes: parsed.transientCustomTypes,
     dream: resolveDreamConfig(parsed.dream, env),
   };
+}
+
+export function resolveMemoryHome(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit = env["OPTCHAT_HOME"]?.trim();
+  if (explicit !== undefined && explicit.length > 0) return expandPath(explicit, process.cwd());
+  const configured = loadOptChatConfig(process.cwd(), undefined, env)?.memoryHome;
+  return configured ?? join(resolveAgentDir(env), "ypi", "optchat");
 }

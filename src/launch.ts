@@ -55,6 +55,7 @@ const CORE_EXTENSIONS: readonly string[] = [
   "src/async-bash.ts",
   "src/optchat.ts",
   "src/tui.ts",
+  "src/hub.ts",
   "src/calm.ts",
 ];
 

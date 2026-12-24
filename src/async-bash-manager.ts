@@ -39,6 +39,7 @@ type TaskStatus = "running" | "completed" | "failed" | "stopped";
 
 export interface TaskSnapshot {
   readonly id: string;
+  readonly title: string | undefined;
   readonly command: string;
   readonly cwd: string;
   readonly outputFile: string;
@@ -95,6 +96,7 @@ export type BashExecutionResult =
 
 export interface RunBashOptions {
   readonly command: string;
+  readonly title?: string;
   readonly cwd: string;
   readonly env: NodeJS.ProcessEnv;
   readonly shellPath?: string;
@@ -116,6 +118,7 @@ export interface AsyncBashManagerOptions {
 
 interface ManagedTask {
   readonly id: string;
+  readonly title: string | undefined;
   readonly command: string;
   readonly cwd: string;
   readonly outputFile: string;
@@ -307,6 +310,7 @@ function formatNotificationXml(task: TaskSnapshot, outputTail: string): string {
 function toSnapshot(task: ManagedTask): TaskSnapshot {
   return {
     id: task.id,
+    title: task.title,
     command: task.command,
     cwd: task.cwd,
     outputFile: task.outputFile,
@@ -671,6 +675,7 @@ export class AsyncBashManager {
     const id = this.allocateId();
     const task: ManagedTask = {
       id,
+      title: options.title,
       command: options.command,
       cwd: options.cwd,
       outputFile: join(this.outputDir, `${id}.log`),

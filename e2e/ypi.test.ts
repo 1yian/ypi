@@ -293,13 +293,43 @@ function createTestUiContext(theme: Theme, captured: CapturedUiState): Extension
   };
 }
 
-function assertBorderFitsWidths(theme: Theme, calm: boolean): void {
+function assertBorderFitsWidths(theme: Theme): void {
   const snapshots = [
-    { phase: "idle" as const, detail: undefined, startedAt: 0, activeToolCount: 0 },
-    { phase: "thinking" as const, detail: undefined, startedAt: 1000, activeToolCount: 0 },
-    { phase: "working" as const, detail: undefined, startedAt: 1000, activeToolCount: 1 },
-    { phase: "command" as const, detail: undefined, startedAt: 1000, activeToolCount: 1 },
-    { phase: "compacting" as const, detail: "18k", startedAt: 1000, activeToolCount: 0 },
+    {
+      phase: "idle" as const,
+      detail: undefined,
+      startedAt: 0,
+      activeToolCount: 0,
+      waitingSince: undefined,
+    },
+    {
+      phase: "thinking" as const,
+      detail: undefined,
+      startedAt: 1000,
+      activeToolCount: 0,
+      waitingSince: undefined,
+    },
+    {
+      phase: "working" as const,
+      detail: undefined,
+      startedAt: 1000,
+      activeToolCount: 1,
+      waitingSince: undefined,
+    },
+    {
+      phase: "command" as const,
+      detail: undefined,
+      startedAt: 1000,
+      activeToolCount: 1,
+      waitingSince: undefined,
+    },
+    {
+      phase: "compacting" as const,
+      detail: "18k",
+      startedAt: 1000,
+      activeToolCount: 0,
+      waitingSince: undefined,
+    },
   ];
 
   for (const snapshot of snapshots) {
@@ -310,13 +340,14 @@ function assertBorderFitsWidths(theme: Theme, calm: boolean): void {
           theme,
           snapshot,
           tick,
-          calm,
+          provider: "anthropic",
+          detachable: true,
           hiddenLineCount: width >= 80 ? 2 : 0,
           now: 14_000,
         });
         assert.ok(
           visibleWidth(line) <= width,
-          `border overflow at width ${width} (calm=${String(calm)}, phase=${snapshot.phase}): ${visibleWidth(line)}`,
+          `border overflow at width ${width} (phase=${snapshot.phase}): ${visibleWidth(line)}`,
         );
       }
     }
@@ -411,55 +442,96 @@ void test("activity tracker distinguishes thinking, working, waiting for command
   assert.ok(changes >= 10);
 });
 
-void test("OpenCode/OMP activity border fits every width cleanly in both normal and calm zen modes", () => {
+void test("activity border fits every width and names what the agent is doing", () => {
   const dark = buildThemeFromJson(join(ROOT, "themes", "ypi.json"));
   const light = buildThemeFromJson(join(ROOT, "themes", "ypi-light.json"));
 
-  assertBorderFitsWidths(dark, false);
-  assertBorderFitsWidths(dark, true);
-  assertBorderFitsWidths(light, false);
-  assertBorderFitsWidths(light, true);
+  assertBorderFitsWidths(dark);
+  assertBorderFitsWidths(light);
 
   const thinkingLine = stripTerminalSequences(
     renderActivityBorder({
       width: 90,
       theme: dark,
-      snapshot: { phase: "thinking", detail: undefined, startedAt: 1000, activeToolCount: 0 },
+      snapshot: {
+        phase: "thinking",
+        detail: undefined,
+        startedAt: 1000,
+        activeToolCount: 0,
+        waitingSince: undefined,
+      },
       tick: 3,
-      calm: false,
+      provider: "anthropic",
+      detachable: true,
       hiddenLineCount: 0,
       now: 14_000,
     }),
   );
   assert.ok(thinkingLine.includes("thinking"));
-  assert.ok(thinkingLine.includes("0:13 · esc"));
+  assert.ok(thinkingLine.includes("0:13"));
+
+  const waitingLine = stripTerminalSequences(
+    renderActivityBorder({
+      width: 90,
+      theme: dark,
+      snapshot: {
+        phase: "thinking",
+        detail: undefined,
+        startedAt: 1000,
+        activeToolCount: 0,
+        waitingSince: 4000,
+      },
+      tick: 3,
+      provider: "anthropic",
+      detachable: false,
+      hiddenLineCount: 0,
+      now: 14_000,
+    }),
+  );
+  assert.ok(waitingLine.includes("waiting on anthropic"));
+  assert.ok(waitingLine.includes("0:10"));
 
   const commandLine = stripTerminalSequences(
     renderActivityBorder({
       width: 90,
       theme: dark,
-      snapshot: { phase: "command", detail: undefined, startedAt: 1000, activeToolCount: 1 },
+      snapshot: {
+        phase: "command",
+        detail: undefined,
+        startedAt: 1000,
+        activeToolCount: 1,
+        waitingSince: undefined,
+      },
       tick: 4,
-      calm: false,
+      provider: "anthropic",
+      detachable: true,
       hiddenLineCount: 0,
       now: 9000,
     }),
   );
-  assert.ok(commandLine.includes("waiting for command"));
+  assert.ok(commandLine.includes("running"));
+  assert.ok(commandLine.includes("ctrl+b"));
 
   const compactLine = stripTerminalSequences(
     renderActivityBorder({
       width: 90,
       theme: dark,
-      snapshot: { phase: "compacting", detail: "18k", startedAt: 1000, activeToolCount: 0 },
+      snapshot: {
+        phase: "compacting",
+        detail: "18k",
+        startedAt: 1000,
+        activeToolCount: 0,
+        waitingSince: undefined,
+      },
       tick: 5,
-      calm: true,
+      provider: "anthropic",
+      detachable: true,
       hiddenLineCount: 0,
       now: 5000,
     }),
   );
-  assert.ok(compactLine.includes("compacting · 18k"));
-  assert.ok(compactLine.includes("☾ calm · 0:04"));
+  assert.ok(compactLine.includes("remembering 18k"));
+  assert.ok(compactLine.includes("0:04"));
 
   const dir = join(tmpdir(), `ypi-calm-e2e-${Date.now()}`);
   mkdirSync(dir, { recursive: true });
@@ -475,7 +547,7 @@ void test("OpenCode/OMP activity border fits every width cleanly in both normal 
   }
 });
 
-void test("Pi isolated extension loading hides all tool calls in calm mode, shows phases, and uses uniform editor rail strokes", async () => {
+void test("Pi isolated extension loading hides all tool calls in calm mode, sails the ship, and shows phases", async () => {
   const dir = join(tmpdir(), `ypi-pi-e2e-${Date.now()}`);
   const agentDir = join(dir, "agent");
   mkdirSync(agentDir, { recursive: true });
@@ -619,8 +691,8 @@ void test("Pi isolated extension loading hides all tool calls in calm mode, show
     const normalToolLines = toolRow.render(80).map((line) => stripTerminalSequences(line));
     const joinedNormalTool = normalToolLines.join("\n");
     assert.ok(joinedNormalTool.includes("bash"));
-    assert.ok(joinedNormalTool.includes("│"), "tool rail should use thin │ stroke");
-    assert.ok(!joinedNormalTool.includes("┃"), "tool rail must not use thick ┃ stroke");
+    assert.ok(joinedNormalTool.includes("echo hello"));
+    assert.equal(joinedNormalTool.includes("world"), false, "successful output stays folded away");
 
     const calmCommand = runner.getCommand("calm");
     assert.ok(calmCommand !== undefined);
@@ -661,11 +733,11 @@ void test("Pi isolated extension loading hides all tool calls in calm mode, show
     editorHolder.current = editorRaw;
 
     const idleCalmLines = editorRaw.render(90).map((line) => stripTerminalSequences(line));
-    const topIdle = idleCalmLines[0] ?? "";
-    const bodyIdle = idleCalmLines[1] ?? "";
+    const shipIdle = idleCalmLines.slice(0, 2).join("\n");
+    const bodyIdle = idleCalmLines[2] ?? "";
     const bottomIdle = idleCalmLines.at(-1) ?? "";
-    assert.ok(topIdle.includes("╭"));
-    assert.ok(topIdle.includes("☾ calm"));
+    assert.ok(shipIdle.includes("◿│◣"), `calm mode sails a ship, got:\n${shipIdle}`);
+    assert.ok(shipIdle.includes("╲▁▁▁╱"));
     assert.ok(bodyIdle.includes("│"));
     assert.ok(!bodyIdle.includes("┃"), "editor rail must match thin ╭/╰ corners with │");
     assert.ok(bottomIdle.includes("╰"));
@@ -708,14 +780,14 @@ void test("Pi isolated extension loading hides all tool calls in calm mode, show
 
     isIdleState = false;
     await runner.emit({ type: "agent_start" });
-    const thinkingTop = stripTerminalSequences(editorRaw.render(90)[0] ?? "");
-    assert.ok(thinkingTop.includes("thinking"));
-    assert.ok(thinkingTop.includes("☾ calm"));
+    const calmThinking = stripTerminalSequences(editorRaw.render(90).slice(0, 2).join("\n"));
+    assert.ok(calmThinking.includes("◿│◣"));
+    assert.match(calmThinking, /0:0\d/u);
 
     queuedSteerText = "stop and do this instead";
     const queuedBottom = stripTerminalSequences(editorRaw.render(90).at(-1) ?? "");
     assert.ok(
-      queuedBottom.includes("enter interrupt & send"),
+      queuedBottom.includes("⏎ interrupt & send"),
       "bottom border hints double-enter interrupt when a message is queued",
     );
 
@@ -737,13 +809,15 @@ void test("Pi isolated extension loading hides all tool calls in calm mode, show
       toolName: "bash",
       args: { command: "sleep 1" },
     });
+    await calmCommand.handler("off", runner.createCommandContext());
     const commandTop = stripTerminalSequences(editorRaw.render(90)[0] ?? "");
-    assert.ok(commandTop.includes("waiting for command"));
+    assert.ok(commandTop.includes("running"));
 
     eventBus.emit(OPTCHAT_COMPACTING_EVENT, { active: true, detail: "24k" });
     const compactTop = stripTerminalSequences(editorRaw.render(90)[0] ?? "");
-    assert.ok(compactTop.includes("compacting · 24k"));
+    assert.ok(compactTop.includes("remembering 24k"));
     eventBus.emit(OPTCHAT_COMPACTING_EVENT, { active: false });
+    await calmCommand.handler("on", runner.createCommandContext());
 
     editorRaw.setText(".");
     editorRaw.handleInput("\r");
@@ -807,7 +881,7 @@ void test("Pi isolated extension loading hides all tool calls in calm mode, show
 
     await calmCommand.handler("off", runner.createCommandContext());
     assert.deepEqual(captured.notifications, [], "/calm off also stays quiet");
-    assert.equal(captured.hiddenThinkingLabel, undefined);
+    assert.equal(captured.hiddenThinkingLabel, "", "the border already says thinking");
     const restoredToolLines = toolRow.render(80).map((line) => stripTerminalSequences(line));
     assert.ok(restoredToolLines.length > 0, "tool row must reappear when calm mode turns off");
     assert.equal(
@@ -1006,7 +1080,7 @@ void test("Pi OptChat extension disables subagents, inspector bar, and noisy sta
   }
 });
 
-void test("loadOptChatConfig defaults OptChat on with tier/compact at 256k fold tokens and supports overrides and opt-out", () => {
+void test("loadOptChatConfig defaults OptChat on with tier/compact folding at the model context limit and supports overrides and opt-out", () => {
   const dir = join(tmpdir(), `ypi-e2e-${Date.now()}`);
   const agentDir = join(dir, "agent");
   mkdirSync(agentDir, { recursive: true });
@@ -1017,7 +1091,7 @@ void test("loadOptChatConfig defaults OptChat on with tier/compact at 256k fold 
     assert.equal(defaults.compactorProvider, "tier");
     assert.equal(defaults.compactorModel, "compact");
     assert.equal(defaults.thinking, "low");
-    assert.equal(defaults.foldTokens, 256_000);
+    assert.equal(defaults.foldTokens, Infinity);
     assert.equal(defaults.foldOnCacheExpiry, true);
 
     assert.equal(
@@ -1469,6 +1543,12 @@ async function createOptChatHarness(
   return { runner, sessionManager, captured, runTurn, zoom };
 }
 
+async function assertRemembers(harness: OptChatHarness, messages: number): Promise<void> {
+  assert.equal(harness.captured.statuses.get("optchat"), undefined, "healthy memory stays quiet");
+  await harness.zoom(messages - 1, 1);
+  await assert.rejects(harness.zoom(messages, 1), /No line/u);
+}
+
 void test("Pi /tree rewind, /fork isolation, and named-profile pre-session history stay synced with OptChat memory", async () => {
   const dir = join("/tmp", `ypi-rw-${Date.now().toString(36)}`);
   const agentDir = join(dir, "a");
@@ -1522,7 +1602,7 @@ void test("Pi /tree rewind, /fork isolation, and named-profile pre-session histo
       "work",
     );
     await flaggedH1.runTurn("work-persist-q", "work-persist-a");
-    assert.equal(flaggedH1.captured.statuses.get("optchat"), "memory · 2 msgs");
+    await assertRemembers(flaggedH1, 2);
     await stopHarness(flaggedH1);
 
     const flaggedS2 = SessionManager.create(dir, sessionsDir);
@@ -1532,7 +1612,7 @@ void test("Pi /tree rewind, /fork isolation, and named-profile pre-session histo
       { type: "session_start", reason: "startup" },
       "work",
     );
-    assert.equal(flaggedH2.captured.statuses.get("optchat"), "memory · 2 msgs");
+    await assertRemembers(flaggedH2, 2);
     const workZ0 = await flaggedH2.zoom(0, 1);
     assert.ok(workZ0.includes("work-persist-q"));
     await stopHarness(flaggedH2);
@@ -1544,7 +1624,7 @@ void test("Pi /tree rewind, /fork isolation, and named-profile pre-session histo
     const t2 = await h1.runTurn("beta-prompt", "beta-answer");
     const t3 = await h1.runTurn("gamma-prompt", "gamma-answer");
 
-    assert.equal(h1.captured.statuses.get("optchat"), "memory · 6 msgs");
+    await assertRemembers(h1, 6);
     const z4 = await h1.zoom(4, 1);
     assert.ok(z4.includes("gamma-prompt"));
 
@@ -1556,7 +1636,7 @@ void test("Pi /tree rewind, /fork isolation, and named-profile pre-session histo
       newLeafId: t1.assistantId,
     });
 
-    assert.equal(h1.captured.statuses.get("optchat"), "memory · 2 msgs");
+    await assertRemembers(h1, 2);
     const z0 = await h1.zoom(0, 1);
     assert.ok(z0.includes("alpha-prompt"));
     await assert.rejects(h1.zoom(2, 1), /No line 2\+1/u);
@@ -1566,7 +1646,7 @@ void test("Pi /tree rewind, /fork isolation, and named-profile pre-session histo
     assert.ok(t2Alt.contextText.includes("alpha-answer"));
     assert.equal(t2Alt.contextText.includes("beta-prompt"), false);
     assert.equal(t2Alt.contextText.includes("gamma-prompt"), false);
-    assert.equal(h1.captured.statuses.get("optchat"), "memory · 4 msgs");
+    await assertRemembers(h1, 4);
 
     s1.branch(t3.assistantId);
     await h1.runner.emit({
@@ -1574,7 +1654,7 @@ void test("Pi /tree rewind, /fork isolation, and named-profile pre-session histo
       oldLeafId: t2Alt.assistantId,
       newLeafId: t3.assistantId,
     });
-    assert.equal(h1.captured.statuses.get("optchat"), "memory · 6 msgs");
+    await assertRemembers(h1, 6);
     const z4Restored = await h1.zoom(4, 1);
     const z2Restored = await h1.zoom(2, 1);
     assert.ok(z4Restored.includes("gamma-prompt"));
@@ -1586,7 +1666,6 @@ void test("Pi /tree rewind, /fork isolation, and named-profile pre-session histo
       oldLeafId: t3.assistantId,
       newLeafId: null,
     });
-    assert.equal(h1.captured.statuses.get("optchat"), undefined);
     await assert.rejects(h1.zoom(0, 1), /No line 0\+1/u);
 
     s1.branch(t2.assistantId);
@@ -1595,7 +1674,7 @@ void test("Pi /tree rewind, /fork isolation, and named-profile pre-session histo
       oldLeafId: null,
       newLeafId: t2.assistantId,
     });
-    assert.equal(h1.captured.statuses.get("optchat"), "memory · 4 msgs");
+    await assertRemembers(h1, 4);
     const s1File = s1.getSessionFile();
     assert.ok(s1File !== undefined);
     await stopHarness(h1, "fork");
@@ -1609,7 +1688,7 @@ void test("Pi /tree rewind, /fork isolation, and named-profile pre-session histo
       previousSessionFile: s1File,
     });
 
-    assert.equal(h2.captured.statuses.get("optchat"), "memory · 2 msgs");
+    await assertRemembers(h2, 2);
     const z0Fork = await h2.zoom(0, 1);
     assert.ok(z0Fork.includes("alpha-prompt"));
     await assert.rejects(h2.zoom(2, 1), /No line 2\+1/u);
@@ -1624,7 +1703,7 @@ void test("Pi /tree rewind, /fork isolation, and named-profile pre-session histo
       type: "session_start",
       reason: "resume",
     });
-    assert.equal(h1Resumed.captured.statuses.get("optchat"), "memory · 4 msgs");
+    await assertRemembers(h1Resumed, 4);
     const z2Resumed = await h1Resumed.zoom(2, 1);
     assert.ok(z2Resumed.includes("beta-prompt"));
     await stopHarness(h1Resumed);
@@ -1648,7 +1727,7 @@ void test("Pi /tree rewind, /fork isolation, and named-profile pre-session histo
       reason: "startup",
     });
     await priorHarness.runTurn("prior-session-q", "prior-session-a");
-    assert.equal(priorHarness.captured.statuses.get("optchat"), "memory · 2 msgs");
+    await assertRemembers(priorHarness, 2);
     await stopHarness(priorHarness);
 
     const nextSession = SessionManager.create(dir, sessionsDir);
@@ -1656,11 +1735,11 @@ void test("Pi /tree rewind, /fork isolation, and named-profile pre-session histo
       type: "session_start",
       reason: "startup",
     });
-    assert.equal(nextHarness.captured.statuses.get("optchat"), "memory · 2 msgs");
+    await assertRemembers(nextHarness, 2);
 
     const nt1 = await nextHarness.runTurn("current-q1", "current-a1");
     const nt2 = await nextHarness.runTurn("current-q2", "current-a2");
-    assert.equal(nextHarness.captured.statuses.get("optchat"), "memory · 6 msgs");
+    await assertRemembers(nextHarness, 6);
 
     nextSession.branch(nt1.assistantId);
     await nextHarness.runner.emit({
@@ -1668,7 +1747,7 @@ void test("Pi /tree rewind, /fork isolation, and named-profile pre-session histo
       oldLeafId: nt2.assistantId,
       newLeafId: nt1.assistantId,
     });
-    assert.equal(nextHarness.captured.statuses.get("optchat"), "memory · 4 msgs");
+    await assertRemembers(nextHarness, 4);
     const nz0 = await nextHarness.zoom(0, 1);
     const nz2 = await nextHarness.zoom(2, 1);
     assert.ok(nz0.includes("prior-session-q"));
@@ -1681,7 +1760,7 @@ void test("Pi /tree rewind, /fork isolation, and named-profile pre-session histo
       oldLeafId: nt1.assistantId,
       newLeafId: null,
     });
-    assert.equal(nextHarness.captured.statuses.get("optchat"), "memory · 2 msgs");
+    await assertRemembers(nextHarness, 2);
     const nz0Root = await nextHarness.zoom(0, 1);
     assert.ok(nz0Root.includes("prior-session-q"));
     await assert.rejects(nextHarness.zoom(2, 1), /No line 2\+1/u);

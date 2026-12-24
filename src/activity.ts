@@ -14,6 +14,7 @@ export interface ActivitySnapshot {
   readonly detail: string | undefined;
   readonly startedAt: number;
   readonly activeToolCount: number;
+  readonly waitingSince: number | undefined;
 }
 
 interface ActivityTracker {
@@ -60,6 +61,7 @@ export function createActivityTracker(onChange?: () => void): ActivityTracker {
   let agentRunning = false;
   let turnPhase: "thinking" | "working" = "thinking";
   let startedAt = 0;
+  let waitingSince: number | undefined;
   let compactDetail: string | undefined;
   const activeTools = new Map<string, string>();
   const compactingSources = new Set<CompactingSource>();
@@ -93,6 +95,7 @@ export function createActivityTracker(onChange?: () => void): ActivityTracker {
     const prevDetail = prevPhase === "compacting" ? compactDetail : undefined;
     agentRunning = false;
     turnPhase = "thinking";
+    waitingSince = undefined;
     startedAt = 0;
     compactDetail = undefined;
     activeTools.clear();
@@ -107,6 +110,7 @@ export function createActivityTracker(onChange?: () => void): ActivityTracker {
     turnPhase = "thinking";
     activeTools.clear();
     startedAt = now;
+    waitingSince = now;
     notifyIfChanged(prevPhase, prevDetail);
   };
 
@@ -115,12 +119,14 @@ export function createActivityTracker(onChange?: () => void): ActivityTracker {
     const prevDetail = prevPhase === "compacting" ? compactDetail : undefined;
     agentRunning = true;
     turnPhase = "thinking";
+    waitingSince = now;
     ensureStartedAt(now);
     notifyIfChanged(prevPhase, prevDetail);
   };
 
   const onAssistantEvent = (eventType: string): void => {
     if (!agentRunning) return;
+    if (eventType !== "start") waitingSince = undefined;
     const prevPhase = derivePhase();
     const prevDetail = prevPhase === "compacting" ? compactDetail : undefined;
     if (eventType === "thinking_start" || eventType === "thinking_delta") {
@@ -140,6 +146,7 @@ export function createActivityTracker(onChange?: () => void): ActivityTracker {
     const prevPhase = derivePhase();
     const prevDetail = prevPhase === "compacting" ? compactDetail : undefined;
     agentRunning = true;
+    waitingSince = undefined;
     ensureStartedAt(now);
     activeTools.set(toolCallId, toolName);
     notifyIfChanged(prevPhase, prevDetail);
@@ -201,6 +208,7 @@ export function createActivityTracker(onChange?: () => void): ActivityTracker {
       detail: phase === "compacting" ? compactDetail : undefined,
       startedAt,
       activeToolCount: activeTools.size,
+      waitingSince,
     };
   };
 

@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   CALM_EVENT,
   LEGACY_CALM_EVENT,
@@ -9,21 +9,19 @@ import {
 export default function ypiCalm(pi: ExtensionAPI): void {
   let calmActive = false;
 
-  const apply = (ui: ExtensionUIContext | undefined, next: boolean): void => {
+  const apply = (next: boolean): void => {
     calmActive = next;
     const payload = { active: next, stockExportRendering: false };
     pi.events.emit(CALM_EVENT, payload);
     pi.events.emit(LEGACY_CALM_EVENT, payload);
-    ui?.setHiddenThinkingLabel(next ? "" : undefined);
   };
 
-  pi.on("session_start", (_event, ctx) => {
-    const initial = loadCalmPreference();
-    apply(ctx.hasUI ? ctx.ui : undefined, initial);
+  pi.on("session_start", () => {
+    apply(loadCalmPreference());
   });
 
   pi.registerCommand("calm", {
-    description: "Toggle calm zen mode (hides all tool calls and softens the interface)",
+    description: "Set sail: hide tool calls and let the ship show the work",
     handler: (args, ctx) => {
       const arg = args.trim().toLowerCase();
       if (arg === "status") {
@@ -38,7 +36,7 @@ export default function ypiCalm(pi: ExtensionAPI): void {
         ctx.ui.notify(`Could not save calm preference: ${message}`, "error");
         return Promise.resolve();
       }
-      apply(ctx.hasUI ? ctx.ui : undefined, next);
+      apply(next);
       return Promise.resolve();
     },
   });

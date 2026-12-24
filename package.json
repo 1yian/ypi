@@ -19,6 +19,7 @@
       "./src/async-bash.ts",
       "./src/optchat.ts",
       "./src/tui.ts",
+      "./src/hub.ts",
       "./src/calm.ts"
     ],
     "themes": [

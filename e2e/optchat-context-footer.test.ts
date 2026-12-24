@@ -16,13 +16,22 @@ import {
   SettingsManager,
   type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
-import { stripTerminalSequences, TuiMainScreen, type Terminal } from "@earendil-works/pi-tui";
+import {
+  KeybindingsManager,
+  stripTerminalSequences,
+  TUI_KEYBINDINGS,
+  TuiMainScreen,
+  type Component,
+  type Terminal,
+} from "@earendil-works/pi-tui";
 
 const ROOT = resolvePath(import.meta.dirname, "..");
 
 function noop(): void {
   return undefined;
 }
+
+const identity = (text: string) => text;
 
 const TEST_MODEL = {
   id: "test-model",
@@ -38,10 +47,12 @@ const TEST_MODEL = {
 };
 
 type FooterFactory = Parameters<ExtensionUIContext["setFooter"]>[0];
+type EditorFactory = Parameters<ExtensionUIContext["setEditorComponent"]>[0];
 
 function createUiContext(
   theme: ExtensionUIContext["theme"],
   onFooter: (factory: FooterFactory) => void,
+  onEditor: (factory: EditorFactory) => void,
   notifications: string[],
 ): ExtensionUIContext {
   return {
@@ -69,7 +80,9 @@ function createUiContext(
     getEditorText: () => "",
     editor: () => Promise.resolve(undefined),
     addAutocompleteProvider: noop,
-    setEditorComponent: noop,
+    setEditorComponent(factory) {
+      onEditor(factory);
+    },
     getEditorComponent: () => undefined,
     theme,
     getAllThemes: () => [],
@@ -118,6 +131,38 @@ function renderFooter(factory: FooterFactory, theme: ExtensionUIContext["theme"]
   } finally {
     component.dispose?.();
   }
+}
+
+function isComponent(value: unknown): value is Component {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "render" in value &&
+    typeof value.render === "function"
+  );
+}
+
+function renderEditor(factory: EditorFactory): string {
+  assert.ok(factory !== undefined, "editor factory must be installed");
+  const editor: unknown = Reflect.apply(factory, undefined, [
+    new TuiMainScreen(createHeadlessTerminal()),
+    {
+      borderColor: identity,
+      selectList: {
+        selectedPrefix: identity,
+        selectedText: identity,
+        description: identity,
+        scrollInfo: identity,
+        noMatch: identity,
+      },
+    },
+    new KeybindingsManager(TUI_KEYBINDINGS),
+  ]);
+  assert.ok(isComponent(editor), "editor factory must build a component");
+  return editor
+    .render(120)
+    .map((line) => stripTerminalSequences(line))
+    .join("\n");
 }
 
 async function createFooterHarness(options: {
@@ -172,6 +217,7 @@ async function createFooterHarness(options: {
   const activeTools = new Set<string>(["zoom", "date"]);
   let lastSystemPrompt = "";
   let footerFactory: FooterFactory;
+  let editorFactory: EditorFactory;
   const errorNotifications: string[] = [];
 
   runner.bindCore(
@@ -226,6 +272,9 @@ async function createFooterHarness(options: {
       (factory) => {
         footerFactory = factory;
       },
+      (factory) => {
+        editorFactory = factory;
+      },
       errorNotifications,
     ),
     "tui",
@@ -235,7 +284,7 @@ async function createFooterHarness(options: {
     runner,
     session,
     errorNotifications,
-    getFooterText: () => renderFooter(footerFactory, theme),
+    getScreenText: () => `${renderEditor(editorFactory)}\n${renderFooter(footerFactory, theme)}`,
     setSystemPrompt(prompt: string) {
       lastSystemPrompt = prompt;
     },
@@ -357,9 +406,9 @@ void test("footer shows OptChat active context instead of raw Pi history after f
     sessionManager.appendMessage(okAssistant);
     await harness.runner.emitMessageEnd({ type: "message_end", message: okAssistant });
 
-    const afterSuccess = harness.getFooterText();
+    const afterSuccess = harness.getScreenText();
     assert.ok(
-      afterSuccess.includes("51k/1.0M 5.1%"),
+      afterSuccess.includes(" 5% ─"),
       `expected footer to reflect provider-reported OptChat usage, got:\n${afterSuccess}`,
     );
 
@@ -367,12 +416,12 @@ void test("footer shows OptChat active context instead of raw Pi history after f
     assert.ok(foldCmd !== undefined, "/fold command must be registered");
     await foldCmd.handler("", harness.runner.createCommandContext());
 
-    const afterFold = harness.getFooterText();
+    const afterFold = harness.getScreenText();
     assert.ok(
-      !afterFold.includes("51k/1.0M") && !afterFold.includes("1.5M"),
+      !afterFold.includes(" 5% ─"),
       `footer must drop from pre-fold 51k after /fold, got:\n${afterFold}`,
     );
-    assert.match(afterFold, /\b(?:\d+(?:\.\d+)?k|\d+)\/1\.0M 0\.\d%/u);
+    assert.ok(afterFold.includes(" <1% ─"));
 
     await harness.runner.emitInput("read runtime.ts", undefined, "interactive");
     const before2 = await harness.runner.emitBeforeAgentStart(
@@ -419,16 +468,16 @@ void test("footer shows OptChat active context instead of raw Pi history after f
       role: "toolResult" as const,
       toolCallId: "read-1",
       toolName: "read",
-      content: [{ type: "text" as const, text: "r".repeat(12_000) }],
+      content: [{ type: "text" as const, text: "r".repeat(120_000) }],
       isError: false,
       timestamp: 14,
     };
     sessionManager.appendMessage(toolResult);
     await harness.runner.emitMessageEnd({ type: "message_end", message: toolResult });
 
-    const afterToolResult = harness.getFooterText();
+    const afterToolResult = harness.getScreenText();
     assert.ok(
-      afterToolResult.includes("54k/1.0M 5.4%"),
+      afterToolResult.includes(" 6% ─"),
       `footer must include trailing tool result tokens on top of OptChat usage, got:\n${afterToolResult}`,
     );
 
@@ -460,13 +509,13 @@ void test("footer shows OptChat active context instead of raw Pi history after f
       `expected Pi raw usage to blow up past 1.4M after context_edit, got ${JSON.stringify(rawPiUsage)}`,
     );
 
-    const afterTimeout = harness.getFooterText();
+    const afterTimeout = harness.getScreenText();
     assert.ok(
-      afterTimeout.includes("54k/1.0M 5.4%"),
+      afterTimeout.includes(" 6% ─"),
       `footer must stay at OptChat context after failed request context_edit, got:\n${afterTimeout}`,
     );
     assert.ok(
-      !afterTimeout.includes("1.5M") && !afterTimeout.includes("150%"),
+      !afterTimeout.includes("100%") && !afterTimeout.includes("150%"),
       `footer must not show raw Pi history blowup, got:\n${afterTimeout}`,
     );
 
@@ -481,12 +530,12 @@ void test("footer shows OptChat active context instead of raw Pi history after f
     });
     await resumed.runner.emit({ type: "session_start", reason: "resume" });
 
-    const afterResume = resumed.getFooterText();
+    const afterResume = resumed.getScreenText();
     assert.ok(
-      !afterResume.includes("1.5M") && !afterResume.includes("150%"),
+      !afterResume.includes("100%") && !afterResume.includes("150%"),
       `resumed footer after trailing context_edit must not show raw Pi blowup, got:\n${afterResume}`,
     );
-    assert.match(afterResume, /\b(?:\d+(?:\.\d+)?k|\d+)\/1\.0M 0\.\d%/u);
+    assert.ok(afterResume.includes(" <1% ─"));
   } finally {
     if (harness !== undefined) await harness.shutdown();
     if (resumed !== undefined) await resumed.shutdown();
@@ -539,13 +588,98 @@ void test("footer still renders Pi context usage when OptChat is not active", as
     });
     await harness.runner.emit({ type: "session_start", reason: "startup" });
 
-    const rendered = harness.getFooterText();
+    const rendered = harness.getScreenText();
     assert.ok(
-      rendered.includes("125k/1.0M 13%"),
+      rendered.includes(" 13% ─"),
       `plain Pi footer must preserve Pi getContextUsage(), got:\n${rendered}`,
     );
   } finally {
     if (harness !== undefined) await harness.shutdown();
+    if (prevCalm === undefined) delete process.env["YPI_CALM_FILE"];
+    else process.env["YPI_CALM_FILE"] = prevCalm;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+void test("a long turn folds on the provider's real token count before it reaches the model's context limit", async () => {
+  const dir = mkdtempSync("/tmp/ypi-lim-");
+  const configPath = join(dir, "optchat.json");
+  writeFileSync(configPath, JSON.stringify({ memoryHome: join(dir, "m") }));
+  const prevConfig = process.env["YPI_OPTCHAT_CONFIG"];
+  const prevCalm = process.env["YPI_CALM_FILE"];
+  process.env["YPI_OPTCHAT_CONFIG"] = configPath;
+  process.env["YPI_CALM_FILE"] = join(dir, "calm.json");
+  initTheme("dark");
+  const sessionManager = SessionManager.create(dir, join(dir, "s"));
+  let harness: Awaited<ReturnType<typeof createFooterHarness>> | undefined;
+  try {
+    harness = await createFooterHarness({
+      dir,
+      agentDir: join(dir, "a"),
+      sessionManager,
+      extensions: [join(ROOT, "src", "optchat.ts"), join(ROOT, "src", "tui.ts")],
+    });
+    const { runner } = harness;
+    await runner.emit({ type: "session_start", reason: "startup" });
+    await runner.emitInput("go", undefined, "interactive");
+    const before = await runner.emitBeforeAgentStart(
+      { messageType: "user", prompt: "go" },
+      { selectedTools: [], cwd: dir, contextFiles: [], skills: [] },
+    );
+    const systemPrompt = before.systemPromptOptions.customPrompt ?? "";
+    harness.setSystemPrompt(systemPrompt);
+    await runner.emit({ type: "agent_start" });
+
+    const task = {
+      role: "user" as const,
+      content: [{ type: "text" as const, text: "go" }],
+      timestamp: 10,
+    };
+    const system = { role: "system" as const, content: systemPrompt, timestamp: 0 };
+    sessionManager.appendMessage(task);
+    await runner.emitMessageEnd({ type: "message_end", message: task });
+    await runner.emitContext([system, task]);
+
+    const reply = async (text: string, totalTokens: number): Promise<string> => {
+      const message = {
+        role: "assistant" as const,
+        content: [{ type: "text" as const, text }],
+        api: "anthropic-messages" as const,
+        provider: "anthropic",
+        model: "test-model",
+        usage: {
+          input: totalTokens,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: "stop" as const,
+        timestamp: 11,
+      };
+      sessionManager.appendMessage(message);
+      await runner.emitMessageEnd({ type: "message_end", message });
+      return JSON.stringify(await runner.emitContext([system, task, message]));
+    };
+
+    const early = "early step ".repeat(30);
+    await reply(early, 600_000);
+    const roomy = await reply("b", 900_000);
+    assert.ok(
+      roomy.includes(`"text":"${early}"`),
+      "900k of a 1M window still fits, so nothing folds",
+    );
+
+    const folded = await reply("c", 975_000);
+    assert.equal(folded.includes(`"text":"${early}"`), false, "the early step moved into memory");
+    assert.ok(folded.includes('"text":"c"'), "the latest step stays word for word");
+    assert.ok(harness.getScreenText().includes(" <1% ─"), harness.getScreenText());
+    assert.deepEqual(harness.errorNotifications, []);
+  } finally {
+    if (harness !== undefined) await harness.shutdown();
+    if (prevConfig === undefined) delete process.env["YPI_OPTCHAT_CONFIG"];
+    else process.env["YPI_OPTCHAT_CONFIG"] = prevConfig;
     if (prevCalm === undefined) delete process.env["YPI_CALM_FILE"];
     else process.env["YPI_CALM_FILE"] = prevCalm;
     rmSync(dir, { recursive: true, force: true });

@@ -90,6 +90,7 @@ export const version = ((): string | undefined => {
 })();
 const brand = version ? `OptChat v${version}` : 'OptChat';
 
+const ANSWER_ROOM = 32_768;
 export interface OptChatCapabilities { guardedContextPath?: string; connectedWindows?: boolean; subagents?: boolean; viewBudget?: number; transientCustomTypes?: readonly string[]; foldTokens?: number; foldAfterIdle?: (model: ExtensionContext['model']) => number | undefined }
 
 export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilities = {}) {
@@ -169,11 +170,8 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
     try { note = importing ? ' · importing' : pendingImport(a.dir) ? ' · import paused: /optchat import' : ''; }
     catch { note = ' · import journal invalid'; }
     if (!subagentsEnabled) {
-      if (a.memory.root.length === 0 && a.memory.pending === 0 && !note) {
-        ctx.ui.setStatus('optchat', undefined);
-        return;
-      }
-      ctx.ui.setStatus('optchat', `memory · ${a.memory.root.length} msgs${a.memory.pending ? ` · ${a.memory.pending} pending` : ''}${note}`);
+      const problem = a.memory.lastError ? `memory: ${oneLine(a.memory.lastError)}` : note ? `memory${note}` : undefined;
+      ctx.ui.setStatus('optchat', problem);
       return;
     }
     ctx.ui.setStatus('optchat', `OptChat: ${a.name} · ${a.memory.root.length} messages · ${a.memory.pending} pending · ${a.children?.ids.length ?? 0} agents${note}`);
@@ -271,7 +269,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
       const memory = await Memory.open(memoryDirectory(dir), createCompressor(ctx.modelRegistry, () => config.compactor, message => {
         usage.compression(message, 'compactor', sessionId);
         status(ctx);
-      }, () => config.summaryAcceptBytes, undefined, () => config.compactorFallbacks ?? DEFAULT_COMPACTOR_FALLBACKS), warning => ctx.ui.notify(warning, 'error'), capabilities.viewBudget, config.jobs);
+      }, () => config.summaryAcceptBytes, undefined, () => config.compactorFallbacks ?? DEFAULT_COMPACTOR_FALLBACKS), warning => { if (!subagentsEnabled && warning.startsWith('Compactor ')) status(ctx); else ctx.ui.notify(warning, 'error'); }, capabilities.viewBudget, config.jobs);
       openingMemory = memory;
       const inbox = new Inbox(dir);
       const recovered = pendingImport(dir) ? 0 : inbox.recover(memory);
@@ -518,15 +516,17 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
   const effectiveFoldTokens = (ctx: ExtensionContext): number | undefined => {
     const fold = capabilities.foldTokens;
     if (fold === undefined) return undefined;
-    const contextWindow = ctx.model?.contextWindow ?? cachedModel(ctx)?.contextWindow;
-    return contextWindow !== undefined && contextWindow > 0 ? Math.min(fold, contextWindow) : fold;
+    const contextWindow = cachedModel(ctx)?.contextWindow ?? ctx.model?.contextWindow;
+    return contextWindow !== undefined && contextWindow > 0 ? Math.min(fold, contextWindow - Math.min(ANSWER_ROOM, Math.round(contextWindow / 8))) : fold;
   };
+  const usedTokens = () => providerContextTokens === undefined ? 0 : providerContextTokens + Math.ceil(trailingContextChars / 4);
+  const charsPerToken = () => usedTokens() > 0 ? Math.min(4, ((view?.length ?? 0) + chars(refreshedRun(run, keep, ''))) / usedTokens()) : 4;
   const startRun = (ctx: ExtensionContext) => {
     flush(); keep = 0; runStarted = true;
     const fold = effectiveFoldTokens(ctx);
     const limit = fold === undefined ? undefined : capabilities.foldAfterIdle?.(cachedModel(ctx));
     const cold = limit !== undefined && cacheIdleMs(ctx) >= limit;
-    if (fold === undefined || view === undefined || cold || (view.length + chars(run) + capped) / 4 >= fold) { run = []; capped = 0; logged = 0; view = undefined; providerContextTokens = undefined; trailingContextChars = 0; }
+    if (fold === undefined || view === undefined || cold || Math.max((view.length + chars(run) + capped) / 4, usedTokens()) >= fold) { run = []; capped = 0; logged = 0; view = undefined; providerContextTokens = undefined; trailingContextChars = 0; }
     const config = active?.config;
     previous = fold === undefined ? config?.previousExchange ? previousExchange(ctx.sessionManager.getBranch(), config.previousExchangeKB * 1000) : [] : [];
     pi.appendEntry(RUN_BOUNDARY, { state: 'start' });
@@ -671,7 +671,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
       // A turn past its budget moves its steps into the view, keeping the task and the last tool call whole (#146).
       const foldLimit = effectiveFoldTokens(ctx);
       const turnBudget = foldLimit !== undefined
-        ? Math.max(0, foldLimit * 4 - view.length)
+        ? Math.max(0, foldLimit * charsPerToken() - view.length)
         : refreshBudget(ctx.model?.contextWindow, refreshFraction(a.config.refreshAt));
       const refresh = refreshPoint(run, keep, turnBudget);
       if (refresh) {
@@ -681,7 +681,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
         pi.events.emit('ypi:optchat-compacting', { active: true, detail });
         try { flush(); await a.memory.settle(ctx.signal); } finally { ctx.ui.setWorkingMessage(); pi.events.emit('ypi:optchat-compacting', { active: false }); }
         view = a.memory.render(); keep = cut; viewRebuilt = true;
-        ctx.ui.notify(`OptChat moved ${detail} tokens of this turn into memory (${((Date.now() - began) / 1000).toFixed(1)}s).`, 'info');
+        if (subagentsEnabled) ctx.ui.notify(`OptChat moved ${detail} tokens of this turn into memory (${((Date.now() - began) / 1000).toFixed(1)}s).`, 'info');
       }
       // Built on every call, unlike the view, so it is never out of date; it goes last, after everything cached.
       const messages = buildContext(event.messages, refreshedRun(run, keep, TURN_REFRESHED), view, promptFor(prompt, a.config, viewDoc), previous, subagentsEnabled && a.children ? atWork(a.children.working) : undefined);
@@ -726,6 +726,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
       emitContext(estimateIdleContextTokens(a, ctx));
       const elapsed = ((Date.now() - began) / 1000).toFixed(1);
       const modelLabel = `${a.config.compactor.provider}/${a.config.compactor.model}`;
+      if (!subagentsEnabled) return;
       if (foldedTokens > 0) {
         ctx.ui.notify(`OptChat folded ~${label} tokens into memory (${elapsed}s via ${modelLabel}).`, 'info');
       } else {

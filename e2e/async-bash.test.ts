@@ -659,7 +659,7 @@ void test("foreground timeout auto-backgrounds without interrupting the process 
     const outputFile = extractTag(xml, "output_file");
     assert.equal(extractTag(xml, "remind_after"), "disabled");
     const widgetText = harness.renderTasksWidget();
-    assert.ok(widgetText !== undefined && widgetText.includes("1 background task"));
+    assert.ok(widgetText !== undefined && widgetText.includes("before-timeout"));
     assert.equal(harness.widgets.get(TASKS_WIDGET_KEY)?.placement, "belowEditor");
 
     await waitForCondition(() => harness.sentMessages.length === 1);
@@ -721,7 +721,7 @@ void test("explicit background execution, failure notification, concurrent tasks
     const id3 = extractTag(extractText(r3.content), "id");
     assert.equal(extractTag(extractText(r1.content), "reason"), "explicit");
     const widgetText = harness.renderTasksWidget();
-    assert.ok(widgetText !== undefined && widgetText.includes("3 background tasks"));
+    assert.equal(widgetText?.match(/sleep/gu)?.length, 3, "every running job gets its own chip");
 
     const listed = await harness.executeTask({ action: "list" });
     const listText = extractText(listed.content);
@@ -752,8 +752,8 @@ void test("explicit background execution, failure notification, concurrent tasks
       .render(100)
       .map((line) => stripTerminalSequences(line))
       .join("\n");
-    assert.ok(renderedList.includes("Background tasks"));
-    assert.ok(renderedList.includes(id3));
+    assert.ok(renderedList.includes("tasks"));
+    assert.ok(renderedList.includes("sleep 30"));
     assert.equal(harness.widgets.get(TASKS_WIDGET_KEY), undefined);
 
     panel.component.handleInput?.("k");
@@ -761,7 +761,7 @@ void test("explicit background execution, failure notification, concurrent tasks
       .render(100)
       .map((line) => stripTerminalSequences(line))
       .join("\n");
-    assert.ok(renderedConfirm.includes(`Press k again to stop task ${id3}`));
+    assert.ok(renderedConfirm.includes("k again to stop"));
 
     panel.component.handleInput?.("k");
     const renderedStopped = panel.component
@@ -1189,13 +1189,11 @@ void test("Claude Code-style TUI shows below-editor strip, live output panel via
 
     await waitForCondition(() => {
       const text = harness.renderTasksWidget(100);
-      return text !== undefined && text.includes("live-line-alpha");
+      return text !== undefined && text.includes("live-line");
     });
     const widgetLine = harness.renderTasksWidget(100);
     assert.ok(widgetLine !== undefined);
-    assert.ok(widgetLine.includes("1 background task"));
-    assert.ok(widgetLine.includes(bgId));
-    assert.ok(widgetLine.includes("↓ to select"));
+    assert.equal(widgetLine.includes(bgId), false, "raw task ids stay out of the strip");
 
     const toolRenderers = harness.runner.resolveToolRenderers("bash", () => ({
       ...(harness.bashTool.renderCall !== undefined
@@ -1243,18 +1241,14 @@ void test("Claude Code-style TUI shows below-editor strip, live output panel via
       .map((line) => stripTerminalSequences(line))
       .join("\n");
     assert.ok(collapsedRow.includes("↳"), `expected subtle ↳ glyph, got: ${collapsedRow}`);
-    assert.ok(
-      collapsedRow.includes(`backgrounded (${bgId})`),
-      `expected subtle backgrounded label, got: ${collapsedRow}`,
-    );
+    assert.equal(collapsedRow.includes(bgId), false, "raw task ids stay out of the chat");
     assert.equal(collapsedRow.includes("lines"), false);
     assert.equal(collapsedRow.includes("<task-backgrounded>"), false);
 
     editor.handleInput("\u001B[B");
     const selectedStrip = harness.renderTasksWidget(100);
     assert.ok(selectedStrip !== undefined);
-    assert.ok(selectedStrip.includes("▸"), `down arrow must select bottom strip: ${selectedStrip}`);
-    assert.ok(selectedStrip.includes("Enter inspect"));
+    assert.ok(selectedStrip.includes("⏎"), `down arrow must select bottom strip: ${selectedStrip}`);
     assert.equal(
       harness.getActivePanel(),
       undefined,
@@ -1264,12 +1258,12 @@ void test("Claude Code-style TUI shows below-editor strip, live output panel via
     editor.handleInput("\u001B[A");
     const unselectedStrip = harness.renderTasksWidget(100);
     assert.ok(unselectedStrip !== undefined);
-    assert.equal(unselectedStrip.includes("▸"), false, "up arrow returns focus to prompt");
+    assert.equal(unselectedStrip.includes("⏎"), false, "up arrow returns focus to prompt");
 
     editor.handleInput("\u001B[B");
     editor.handleInput("h");
     assert.equal(editor.getText(), "h", "typing while bar selected returns to editor seamlessly");
-    assert.equal(harness.renderTasksWidget(100)?.includes("▸"), false);
+    assert.equal(harness.renderTasksWidget(100)?.includes("⏎"), false);
     editor.handleInput("\u007F");
 
     editor.handleInput("\u001B[B");
@@ -1283,7 +1277,7 @@ void test("Claude Code-style TUI shows below-editor strip, live output panel via
         .render(100)
         .map((line) => stripTerminalSequences(line))
         .join("\n");
-      return listText.includes("live-line-gamma") && listText.includes("● live");
+      return listText.includes("live-line-gamma") && listText.includes("●");
     });
 
     panel.component.handleInput?.("\r");
@@ -1291,18 +1285,17 @@ void test("Claude Code-style TUI shows below-editor strip, live output panel via
       .render(100)
       .map((line) => stripTerminalSequences(line))
       .join("\n");
-    assert.ok(detailText.includes(`Task ${bgId}`));
+    assert.ok(detailText.includes("running"));
     assert.ok(detailText.includes("live-line-alpha"));
     assert.ok(detailText.includes("live-line-beta"));
     assert.ok(detailText.includes("live-line-gamma"));
-    assert.ok(detailText.includes("● live"));
 
     panel.component.handleInput?.("\u001B[D");
     const backToList = panel.component
       .render(100)
       .map((line) => stripTerminalSequences(line))
       .join("\n");
-    assert.ok(backToList.includes("Background tasks"));
+    assert.ok(backToList.includes("⏎ output"));
 
     panel.component.handleInput?.("\u001B");
     await waitForCondition(

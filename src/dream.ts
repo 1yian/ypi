@@ -8,13 +8,17 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import {
   createAgentSession,
   DefaultResourceLoader,
-  getAgentDir,
   ModelRegistry,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { isAutoMemoryProfile, readMemoryIndex } from "./auto-memory.ts";
-import { loadOptChatConfig, type ResolvedDreamConfig } from "./config.ts";
+import {
+  loadOptChatConfig,
+  resolveAgentDir,
+  resolveMemoryHome,
+  type ResolvedDreamConfig,
+} from "./config.ts";
 import {
   acquireDreamLock,
   applyDreamStaging,
@@ -30,9 +34,10 @@ import {
   loadDreamState,
   openReadOnlyOptChatMemory,
   readActiveDreamLock,
-  readLatestDreamLog,
+  readDreamRuns,
+  formatDreamRun,
   saveDreamState,
-  writeDreamRunLog,
+  writeDreamRun,
   type DreamMergeResult,
   type DreamStaging,
   type DreamState,
@@ -115,14 +120,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function resolveAgentDirFromEnv(env: NodeJS.ProcessEnv): string {
-  const configured = env["PI_CODING_AGENT_DIR"]?.trim();
-  if (configured !== undefined && configured.length > 0) {
-    return resolve(configured.replace(/^~(?=\/|$)/u, homedir()));
-  }
-  return getAgentDir();
 }
 
 function defaultDreamConfig(): ResolvedDreamConfig {
@@ -405,25 +402,11 @@ interface ResolvedDreamContext {
   readonly checkSchedule: boolean;
 }
 
-function resolveMemoryHome(
-  explicit: string | undefined,
-  configured: string | undefined,
-  agentDir: string,
-  env: NodeJS.ProcessEnv,
-): string {
-  if (explicit !== undefined && explicit.length > 0) return resolve(explicit);
-  const envHome = env["OPTCHAT_HOME"]?.trim();
-  if (envHome !== undefined && envHome.length > 0) {
-    return resolve(envHome.replace(/^~(?=\/|$)/u, homedir()));
-  }
-  return configured ?? join(agentDir, "ypi", "optchat");
-}
-
 function resolveDreamContext(options: RunDreamOptions): ResolvedDreamContext {
   const env = options.env ?? process.env;
   const loadedConfig = loadOptChatConfig(process.cwd(), undefined, env);
-  const agentDir = options.agentDir ?? resolveAgentDirFromEnv(env);
-  const memoryHome = resolveMemoryHome(options.memoryHome, loadedConfig?.memoryHome, agentDir, env);
+  const agentDir = options.agentDir ?? resolveAgentDir(env);
+  const memoryHome = resolve(options.memoryHome ?? resolveMemoryHome(env));
   const profileName = options.profileName ?? AUTO_MEMORY_PROFILE;
   return {
     profileName,
@@ -467,7 +450,7 @@ function commitDreamSuccess(params: {
   };
   saveDreamState(ctx.profileDir, nextState);
 
-  const logPath = writeDreamRunLog(ctx.profileDir, {
+  const logPath = writeDreamRun(ctx.profileDir, {
     runId,
     profile: ctx.profileName,
     startedAt,
@@ -509,7 +492,7 @@ function recordDreamFailure(params: {
   };
   saveDreamState(ctx.profileDir, failedState);
 
-  const logPath = writeDreamRunLog(ctx.profileDir, {
+  const logPath = writeDreamRun(ctx.profileDir, {
     runId,
     profile: ctx.profileName,
     startedAt,
@@ -755,10 +738,7 @@ function uninstallDreamSchedule(env: NodeJS.ProcessEnv = process.env): string {
   return `No schedule installed at ${plistPath}.`;
 }
 
-export function formatDreamStatus(
-  profileDir: string,
-  env: NodeJS.ProcessEnv = process.env,
-): string {
+function formatDreamStatus(profileDir: string, env: NodeJS.ProcessEnv = process.env): string {
   const state = loadDreamState(profileDir);
   const activeLock = readActiveDreamLock(profileDir);
   const indexContent = readMemoryIndex(profileDir);
@@ -767,7 +747,6 @@ export function formatDreamStatus(
   const fileCount = countMemoryFiles(profileDir);
   const plistPath = launchAgentPlistPath(env["HOME"] ?? homedir());
   const scheduleInstalled = process.platform === "darwin" && existsSync(plistPath);
-  const latestLog = readLatestDreamLog(profileDir);
 
   const lines = [
     `Profile: ${AUTO_MEMORY_PROFILE} (${profileDir})`,
@@ -787,9 +766,6 @@ export function formatDreamStatus(
   }
   if (state.lastSummary !== undefined) {
     lines.push(`Last summary: ${state.lastSummary}`);
-  }
-  if (latestLog !== undefined) {
-    lines.push(`Latest log: ${latestLog.path}`);
   }
   return lines.join("\n");
 }
@@ -821,8 +797,8 @@ export async function runDreamCli(
   }
 
   const config = loadOptChatConfig(process.cwd(), undefined, env);
-  const agentDir = resolveAgentDirFromEnv(env);
-  const memoryHome = resolveMemoryHome(undefined, config?.memoryHome, agentDir, env);
+  const agentDir = resolveAgentDir(env);
+  const memoryHome = resolveMemoryHome(env);
   const dreamConfig = config?.dream ?? defaultDreamConfig();
   const profileDir = resolve(memoryHome, "profiles", AUTO_MEMORY_PROFILE);
 
@@ -843,12 +819,10 @@ export async function runDreamCli(
   }
 
   if (argv.includes("--log")) {
-    const latest = readLatestDreamLog(profileDir);
-    if (latest === undefined) {
-      process.stdout.write("No dream logs found.\n");
-      return 0;
-    }
-    process.stdout.write(`=== ${latest.path} ===\n${latest.content}`);
+    const [latest] = readDreamRuns(profileDir);
+    process.stdout.write(
+      `${latest === undefined ? "No dream logs found." : formatDreamRun(latest)}\n`,
+    );
     return 0;
   }
 

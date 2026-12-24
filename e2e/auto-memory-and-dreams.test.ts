@@ -290,17 +290,11 @@ async function runOptChatPromptProbe(options: {
       return result.systemPromptOptions;
     };
 
-    const runDreamCommand = async (args: string) => {
-      const cmd = runner.getCommand("dream");
-      assert.ok(cmd !== undefined, "expected /dream command to be registered");
-      await cmd.handler(args, runner.createCommandContext());
-    };
-
     const shutdown = async () => {
       await runner.emit({ type: "session_shutdown", reason: "quit" });
     };
 
-    return { fireBeforeAgentStart, runDreamCommand, notifications, shutdown };
+    return { fireBeforeAgentStart, notifications, shutdown };
   } finally {
     for (const [key, value] of Object.entries(prevEnv)) {
       if (value === undefined) Reflect.deleteProperty(process.env, key);
@@ -373,9 +367,6 @@ void test("Auto Memory injects only for main profile, stays prompt-cache stable,
       assert.ok(autoMem4 !== undefined);
       assert.ok(autoMem4.includes("WARNING: MEMORY.md is 225 lines /"));
       assert.ok(!autoMem4.includes("entry_224.md"));
-
-      await mainProbe.runDreamCommand("status");
-      assert.ok(mainProbe.notifications.some((msg) => msg.includes("Profile: main")));
     } finally {
       await mainProbe.shutdown();
     }
@@ -394,13 +385,6 @@ void test("Auto Memory injects only for main profile, stays prompt-cache stable,
       const workTurn = await workProbe.fireBeforeAgentStart();
       assert.equal(workTurn.sections["auto_memory"], undefined);
       assert.equal(existsSync(memoryDirPath(workProfileDir)), false);
-
-      await workProbe.runDreamCommand("status");
-      assert.ok(
-        workProbe.notifications.some((msg) =>
-          msg.includes('only apply when the active OptChat profile is "main"'),
-        ),
-      );
     } finally {
       await workProbe.shutdown();
     }
