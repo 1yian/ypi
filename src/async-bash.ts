@@ -12,6 +12,23 @@ import {
   type TaskNotification,
   type TaskSnapshot,
 } from "./async-bash-manager.ts";
+import {
+  createTasksStatusWidget,
+  formatTaskDuration,
+  parseBackgroundedTaskDetails,
+  parseTasksBarSelectEvent,
+  renderBackgroundedResult,
+  showTasksPanel,
+  TASKS_BACKGROUND_FOREGROUND_EVENT,
+  TASKS_BAR_SELECT_EVENT,
+  TASKS_OPEN_EVENT,
+  TASKS_STATE_EVENT,
+  TASKS_WIDGET_KEY,
+  type BackgroundedTaskDetails,
+} from "./async-bash-ui.ts";
+
+const FOREGROUND_HINT_DELAY_MS = 1500;
+const WIDGET_OUTPUT_RENDER_THROTTLE_MS = 100;
 
 export const TASK_NOTIFICATION_CUSTOM_TYPE = "ypi-task-notification";
 export const TASK_REMINDER_CUSTOM_TYPE = "ypi-task-reminder";
@@ -100,17 +117,9 @@ function buildShellEnv(ctx: ExtensionContext): NodeJS.ProcessEnv {
   return env;
 }
 
-function formatDurationSeconds(ms: number): string {
-  const seconds = Math.max(0, Math.round(ms / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  const rem = seconds % 60;
-  return `${minutes}m${rem < 10 ? "0" : ""}${rem}s`;
-}
-
 function formatTaskLine(task: TaskSnapshot, now: number): string {
   const endTime = task.endedAt ?? now;
-  const runtime = formatDurationSeconds(endTime - task.startedAt);
+  const runtime = formatTaskDuration(endTime - task.startedAt);
   const exitText = task.exitCode !== undefined ? ` exit=${task.exitCode}` : "";
   const remindText =
     task.status === "running"
@@ -151,14 +160,54 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
   let activeCtx: ExtensionContext | undefined;
   let piCompacting = false;
   let optchatCompacting = false;
+  let panelOpen = false;
+  let barSelected = false;
+  let widgetMounted = false;
+  let foregroundHintVisible = false;
+  let foregroundHintTimer: ReturnType<typeof setTimeout> | undefined;
+  let widgetOutputRenderTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastWidgetOutputRenderAt = 0;
+  let requestWidgetRender: (() => void) | undefined;
+  const outputListeners = new Set<(taskId: string) => void>();
   const deferredNotifications: TaskNotification[] = [];
 
   const isCompacting = (): boolean => piCompacting || optchatCompacting;
 
-  const updateTaskStatus = (runningCount: number): void => {
-    if (activeCtx?.hasUI !== true) return;
-    activeCtx.ui.setStatus("tasks", runningCount > 0 ? `bg: ${runningCount} running` : undefined);
+  const clearForegroundHintTimer = (): void => {
+    if (foregroundHintTimer !== undefined) {
+      clearTimeout(foregroundHintTimer);
+      foregroundHintTimer = undefined;
+    }
   };
+
+  const clearWidgetOutputRenderTimer = (): void => {
+    if (widgetOutputRenderTimer !== undefined) {
+      clearTimeout(widgetOutputRenderTimer);
+      widgetOutputRenderTimer = undefined;
+    }
+  };
+
+  const scheduleWidgetOutputRender = (): void => {
+    if (!widgetMounted || panelOpen || requestWidgetRender === undefined) return;
+    const now = Date.now();
+    const elapsed = now - lastWidgetOutputRenderAt;
+    if (elapsed >= WIDGET_OUTPUT_RENDER_THROTTLE_MS) {
+      lastWidgetOutputRenderAt = now;
+      clearWidgetOutputRenderTimer();
+      requestWidgetRender();
+      return;
+    }
+    if (widgetOutputRenderTimer === undefined) {
+      widgetOutputRenderTimer = setTimeout(() => {
+        widgetOutputRenderTimer = undefined;
+        lastWidgetOutputRenderAt = Date.now();
+        requestWidgetRender?.();
+      }, WIDGET_OUTPUT_RENDER_THROTTLE_MS - elapsed);
+      widgetOutputRenderTimer.unref();
+    }
+  };
+
+  const uiSync: { run?: () => void; openPanel?: (ctx: ExtensionContext) => Promise<void> } = {};
 
   const deliverNotification = (notification: TaskNotification): void => {
     const customType =
@@ -214,8 +263,151 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
     ...(defaultTimeout !== undefined ? { defaultForegroundTimeoutSeconds: defaultTimeout } : {}),
     ...(defaultRemind !== undefined ? { defaultRemindAfterSeconds: defaultRemind } : {}),
     onNotification: enqueueOrDeliver,
-    onTasksChanged: updateTaskStatus,
+    onTasksChanged: () => {
+      uiSync.run?.();
+    },
+    onTaskOutput: (taskId) => {
+      for (const listener of outputListeners) {
+        listener(taskId);
+      }
+      scheduleWidgetOutputRender();
+    },
   });
+
+  const syncWidget = (): void => {
+    if (activeCtx?.hasUI !== true) return;
+    const tasks = manager.listTasks();
+    const runningBg = tasks.some((t) => t.mode === "background" && t.status === "running");
+    const shouldMount = !panelOpen && (runningBg || foregroundHintVisible);
+    if (shouldMount) {
+      if (!widgetMounted) {
+        widgetMounted = true;
+        activeCtx.ui.setWidget(
+          TASKS_WIDGET_KEY,
+          (tui, theme) => {
+            requestWidgetRender = () => {
+              tui.requestRender();
+            };
+            const widget = createTasksStatusWidget(
+              {
+                listTasks: () => manager.listTasks(),
+                showForegroundHint: () => foregroundHintVisible,
+                isSelected: () => barSelected,
+                getLiveOutput: (id) => manager.getTaskLiveOutput(id),
+                onOpenTasks: () => {
+                  if (activeCtx !== undefined) {
+                    void uiSync.openPanel?.(activeCtx);
+                  }
+                },
+                onBackgroundForeground: () => {
+                  if (manager.hasForegroundTasks()) {
+                    manager.backgroundForegroundTasks("user_input");
+                  }
+                },
+              },
+              tui,
+              theme,
+            );
+            return {
+              render: (width) => widget.render(width),
+              handleMouse: (event) => widget.handleMouse?.(event),
+              invalidate: () => {
+                widget.invalidate();
+              },
+              dispose() {
+                widget.dispose();
+                requestWidgetRender = undefined;
+              },
+            };
+          },
+          { placement: "belowEditor" },
+        );
+      } else {
+        requestWidgetRender?.();
+      }
+    } else if (widgetMounted) {
+      widgetMounted = false;
+      clearWidgetOutputRenderTimer();
+      requestWidgetRender = undefined;
+      activeCtx.ui.setWidget(TASKS_WIDGET_KEY, undefined);
+    }
+  };
+
+  const syncTasksUi = (): void => {
+    const tasks = manager.listTasks();
+    const runningBackground = tasks.filter(
+      (t) => t.mode === "background" && t.status === "running",
+    ).length;
+    const runningForeground = tasks.filter(
+      (t) => t.mode === "foreground" && t.status === "running",
+    ).length;
+    if (runningBackground === 0 && barSelected) {
+      barSelected = false;
+      pi.events.emit(TASKS_BAR_SELECT_EVENT, { selected: false });
+    }
+    pi.events.emit(TASKS_STATE_EVENT, {
+      runningBackground,
+      runningForeground,
+      total: tasks.length,
+    });
+
+    if (runningForeground > 0) {
+      if (!foregroundHintVisible && foregroundHintTimer === undefined) {
+        foregroundHintTimer = setTimeout(() => {
+          foregroundHintTimer = undefined;
+          if (manager.hasForegroundTasks()) {
+            foregroundHintVisible = true;
+            syncWidget();
+          }
+        }, FOREGROUND_HINT_DELAY_MS);
+        foregroundHintTimer.unref();
+      }
+    } else {
+      clearForegroundHintTimer();
+      foregroundHintVisible = false;
+    }
+
+    syncWidget();
+  };
+
+  uiSync.run = syncTasksUi;
+
+  const openTasksPanel = async (ctx: ExtensionContext): Promise<void> => {
+    if (panelOpen) return;
+    if (barSelected) {
+      barSelected = false;
+      pi.events.emit(TASKS_BAR_SELECT_EVENT, { selected: false });
+    }
+    const tasks = manager.listTasks();
+    if (tasks.length === 0) {
+      ctx.ui.notify("No background bash tasks.", "info");
+      return;
+    }
+    if (!ctx.hasUI) {
+      ctx.ui.notify(formatTaskList(tasks), "info");
+      return;
+    }
+    panelOpen = true;
+    syncWidget();
+    try {
+      await showTasksPanel(ctx, {
+        listTasks: () => manager.listTasks(),
+        stopTask: (id) => manager.stopTask(id),
+        getLiveOutput: (id) => manager.getTaskLiveOutput(id),
+        subscribeOutput: (listener) => {
+          outputListeners.add(listener);
+          return () => {
+            outputListeners.delete(listener);
+          };
+        },
+      });
+    } finally {
+      panelOpen = false;
+      syncTasksUi();
+    }
+  };
+
+  uiSync.openPanel = openTasksPanel;
 
   const baseBash = createBashToolDefinition(process.cwd());
 
@@ -254,17 +446,38 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
     },
   );
 
-  pi.registerTool({
+  type AsyncBashToolDetails = BashToolDetails & {
+    readonly backgroundedTask?: BackgroundedTaskDetails;
+  };
+  type BaseBashRenderState = Parameters<NonNullable<typeof baseBash.renderResult>>[3]["state"];
+
+  pi.registerTool<typeof bashParamsSchema, AsyncBashToolDetails | undefined, BaseBashRenderState>({
     name: "bash",
     label: "bash",
     description: BASH_TOOL_DESCRIPTION,
     promptSnippet: "Execute bash commands (foreground with auto-backgrounding and async wakes)",
     promptGuidelines: [
       "You can inspect PI_* environment variables for current model and session details.",
+      "Never fire-and-forget long-running work: assume this session runs forever and track every long-running job with a backgrounded bash task (run_in_background: true or auto-backgrounded) that exits when the job completes.",
     ],
     parameters: bashParamsSchema,
     ...(baseBash.renderCall !== undefined ? { renderCall: baseBash.renderCall } : {}),
-    ...(baseBash.renderResult !== undefined ? { renderResult: baseBash.renderResult } : {}),
+    renderResult(result, options, theme, context) {
+      const bg = parseBackgroundedTaskDetails(result.details);
+      if (bg !== undefined) {
+        return renderBackgroundedResult(bg, options.expanded, theme);
+      }
+      if (baseBash.renderResult !== undefined) {
+        return baseBash.renderResult(result, options, theme, {
+          ...context,
+          args: {
+            command: context.args.command,
+            ...(context.args.timeout !== undefined ? { timeout: context.args.timeout } : {}),
+          },
+        });
+      }
+      return new Text("", 0, 0);
+    },
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const settings = pi.getSettings();
       const commandPrefix = settings.shellCommandPrefix;
@@ -309,9 +522,17 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
       });
 
       if (result.kind === "backgrounded") {
-        const bgDetails: BashToolDetails = {
-          fullOutputPath: result.task.outputFile,
+        const backgroundedTask: BackgroundedTaskDetails = {
+          id: result.task.id,
+          reason: result.reason,
+          outputFile: result.task.outputFile,
+          remindAfterSeconds: result.task.remindAfterSeconds,
         };
+        const bgDetails: BashToolDetails & { readonly backgroundedTask: BackgroundedTaskDetails } =
+          {
+            fullOutputPath: result.task.outputFile,
+            backgroundedTask,
+          };
         return {
           content: [{ type: "text", text: result.xml }],
           details: bgDetails,
@@ -386,43 +607,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
   pi.registerCommand("tasks", {
     description: "Inspect and stop background bash tasks",
     handler: async (_args, ctx) => {
-      const tasks = manager.listTasks();
-      if (tasks.length === 0) {
-        ctx.ui.notify("No background bash tasks.", "info");
-        return;
-      }
-      if (!ctx.hasUI) {
-        ctx.ui.notify(formatTaskList(tasks), "info");
-        return;
-      }
-
-      const now = Date.now();
-      const options = new Map<string, TaskSnapshot>();
-      for (const task of tasks) {
-        options.set(formatTaskLine(task, now), task);
-      }
-
-      const chosenLabel = await ctx.ui.select("Background bash tasks", [...options.keys()]);
-      if (chosenLabel === undefined) return;
-      const chosen = options.get(chosenLabel);
-      if (chosen === undefined) return;
-
-      if (chosen.status !== "running") {
-        ctx.ui.notify(`Task ${chosen.id} (${chosen.status}) output: ${chosen.outputFile}`, "info");
-        return;
-      }
-
-      const action = await ctx.ui.select(`Task ${chosen.id} · ${chosen.command}`, [
-        "Stop task",
-        "Show output path",
-        "Cancel",
-      ]);
-      if (action === "Stop task") {
-        manager.stopTask(chosen.id);
-        ctx.ui.notify(`Stopped task ${chosen.id}.`, "info");
-      } else if (action === "Show output path") {
-        ctx.ui.notify(`Task ${chosen.id} output: ${chosen.outputFile}`, "info");
-      }
+      await openTasksPanel(ctx);
     },
   });
 
@@ -430,8 +615,33 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
     activeCtx = ctx;
     piCompacting = false;
     optchatCompacting = false;
-    const running = manager.listTasks().filter((task) => task.status === "running").length;
-    updateTaskStatus(running);
+    panelOpen = false;
+    barSelected = false;
+    widgetMounted = false;
+    clearForegroundHintTimer();
+    clearWidgetOutputRenderTimer();
+    foregroundHintVisible = false;
+    syncTasksUi();
+  });
+
+  pi.events.on(TASKS_BAR_SELECT_EVENT, (data: unknown) => {
+    const parsed = parseTasksBarSelectEvent(data);
+    if (parsed === undefined) return;
+    if (barSelected === parsed.selected) return;
+    barSelected = parsed.selected;
+    requestWidgetRender?.();
+  });
+
+  pi.events.on(TASKS_OPEN_EVENT, () => {
+    if (activeCtx !== undefined) {
+      void openTasksPanel(activeCtx);
+    }
+  });
+
+  pi.events.on(TASKS_BACKGROUND_FOREGROUND_EVENT, () => {
+    if (manager.hasForegroundTasks()) {
+      manager.backgroundForegroundTasks("user_input");
+    }
   });
 
   pi.on("input", (event) => {
@@ -469,8 +679,24 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
 
   pi.on("session_shutdown", () => {
     deferredNotifications.length = 0;
+    outputListeners.clear();
+    clearForegroundHintTimer();
+    clearWidgetOutputRenderTimer();
+    foregroundHintVisible = false;
+    panelOpen = false;
+    barSelected = false;
     manager.shutdown();
-    updateTaskStatus(0);
+    if (widgetMounted && activeCtx?.hasUI === true) {
+      activeCtx.ui.setWidget(TASKS_WIDGET_KEY, undefined);
+    }
+    widgetMounted = false;
+    requestWidgetRender = undefined;
+    pi.events.emit(TASKS_BAR_SELECT_EVENT, { selected: false });
+    pi.events.emit(TASKS_STATE_EVENT, {
+      runningBackground: 0,
+      runningForeground: 0,
+      total: 0,
+    });
     activeCtx = undefined;
   });
 }

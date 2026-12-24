@@ -28,6 +28,7 @@ export const MAX_REMIND_AFTER_S = 86_400;
 
 const OUTPUT_TAIL_MAX_CHARS = 4000;
 const OUTPUT_TAIL_MAX_LINES = 40;
+const LIVE_OUTPUT_MAX_BYTES = 64 * 1024;
 const FOREGROUND_BUFFER_MAX_BYTES = DEFAULT_MAX_BYTES * 2;
 const EXIT_STDIO_GRACE_MS = 100;
 const STREAM_UPDATE_THROTTLE_MS = 100;
@@ -110,6 +111,7 @@ export interface AsyncBashManagerOptions {
   readonly defaultRemindAfterSeconds?: number;
   readonly onNotification?: (notification: TaskNotification) => void;
   readonly onTasksChanged?: (runningBackgroundCount: number) => void;
+  readonly onTaskOutput?: (taskId: string) => void;
 }
 
 interface ManagedTask {
@@ -460,6 +462,7 @@ export class AsyncBashManager {
   private readonly defaultRemindAfterSeconds: number;
   private readonly onNotification: ((notification: TaskNotification) => void) | undefined;
   private readonly onTasksChanged: ((runningBackgroundCount: number) => void) | undefined;
+  private readonly onTaskOutput: ((taskId: string) => void) | undefined;
   private readonly tasks = new Map<string, ManagedTask>();
   private shuttingDown = false;
 
@@ -470,6 +473,7 @@ export class AsyncBashManager {
     this.defaultRemindAfterSeconds = options.defaultRemindAfterSeconds ?? DEFAULT_REMIND_AFTER_S;
     this.onNotification = options.onNotification;
     this.onTasksChanged = options.onTasksChanged;
+    this.onTaskOutput = options.onTaskOutput;
   }
 
   private allocateId(): string {
@@ -714,7 +718,22 @@ export class AsyncBashManager {
       });
     }
 
+    this.emitRunningCount();
     return this.runForeground(task, child, foregroundTimeoutSeconds, options);
+  }
+
+  public getTaskLiveOutput(
+    id: string,
+  ): { readonly text: string; readonly truncated: boolean } | undefined {
+    const task = this.tasks.get(id);
+    if (task === undefined) return undefined;
+    if (task.tailChunks.length === 0) {
+      return { text: "", truncated: false };
+    }
+    return {
+      text: Buffer.concat(task.tailChunks).toString("utf8"),
+      truncated: task.totalBytes > task.tailBytes,
+    };
   }
 
   private recordChunk(task: ManagedTask, chunk: Buffer): void {
@@ -724,7 +743,7 @@ export class AsyncBashManager {
       task.tailChunks,
       task.tailBytes,
       chunk,
-      OUTPUT_TAIL_MAX_CHARS * 4,
+      LIVE_OUTPUT_MAX_BYTES,
     );
     if (task.logStream !== undefined) {
       task.logStream.write(chunk);
@@ -740,6 +759,7 @@ export class AsyncBashManager {
         FOREGROUND_BUFFER_MAX_BYTES,
       );
     }
+    this.onTaskOutput?.(task.id);
   }
 
   private async emitCompletionAfterClose(task: ManagedTask): Promise<void> {
@@ -908,6 +928,7 @@ export class AsyncBashManager {
           killProcessTree(task.pid);
         }
         void closeLogStream(task);
+        this.emitRunningCount();
         this.pruneFinishedTasks();
         const raw = Buffer.concat(task.foregroundChunks).toString("utf8");
         const partial = sanitizeOutput(raw).trimEnd();
@@ -971,6 +992,7 @@ export class AsyncBashManager {
         task.errorMessage = errorMessage;
         task.status = code === 0 && errorMessage === undefined ? "completed" : "failed";
         task.notified = true;
+        this.emitRunningCount();
         this.pruneFinishedTasks();
 
         const raw = Buffer.concat(task.foregroundChunks).toString("utf8");

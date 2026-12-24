@@ -16,7 +16,7 @@ module.exports = {
       name: "pure-modules-never-import-extensions",
       severity: "error",
       from: {
-        path: "^src/(activity|activity-renderer|async-bash-manager|calm-state|config|launch)\\.ts$",
+        path: "^src/(activity|activity-renderer|async-bash-manager|async-bash-ui|calm-state|config|launch)\\.ts$",
       },
       to: {
         path: "^src/(tui|calm|optchat|async-bash)\\.ts$",

@@ -9,6 +9,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
   Box,
+  matchesKey,
   stripTerminalSequences,
   Text,
   truncateToWidth,
@@ -29,6 +30,18 @@ import {
   phaseRailToken,
   renderActivityBorder,
 } from "./activity-renderer.ts";
+import {
+  formatBackgroundReason,
+  parseBackgroundedTaskDetails,
+  parseTasksBarSelectEvent,
+  parseTasksStateEvent,
+  TASKS_BACKGROUND_FOREGROUND_EVENT,
+  TASKS_BAR_SELECT_EVENT,
+  TASKS_OPEN_EVENT,
+  TASKS_STATE_EVENT,
+  type BackgroundedTaskDetails,
+  type TasksStateEvent,
+} from "./async-bash-ui.ts";
 import { createAutoExitController } from "./auto-exit.ts";
 import { CALM_EVENT, LEGACY_CALM_EVENT, loadCalmPreference, parseCalmEvent } from "./calm-state.ts";
 
@@ -68,6 +81,7 @@ interface ToolLineState {
   isError?: boolean | undefined;
   durationMs?: number | undefined;
   resultText?: string | undefined;
+  backgroundedTask?: BackgroundedTaskDetails | undefined;
 }
 
 interface StatItem {
@@ -87,6 +101,10 @@ interface YpiEditorCallbacks {
   readonly onContinueShortcut: () => void;
   readonly onCompactCommand: () => boolean;
   readonly onExportCommand: () => void;
+  readonly isTasksBarSelected: () => boolean;
+  readonly onSelectTasksBar: (selected: boolean) => boolean;
+  readonly onOpenTasks: () => boolean;
+  readonly onBackgroundForegroundTask: () => boolean;
 }
 
 const CONTINUE_MESSAGE_TYPE = "ypi-continue";
@@ -418,6 +436,9 @@ function extractResultText(
 }
 
 function summarizeToolMeta(state: ToolLineState): string | undefined {
+  if (state.isPartial !== true && state.backgroundedTask !== undefined) {
+    return `${formatBackgroundReason(state.backgroundedTask.reason)} (${state.backgroundedTask.id})`;
+  }
   const parts: string[] = [];
   if (state.isPartial === true) {
     parts.push("running");
@@ -448,11 +469,7 @@ function installHeader(ctx: ExtensionContext): void {
       const cwd = theme.fg("muted", formatCwd(ctx.sessionManager.getCwd()));
       const modelLabel = ctx.model === undefined ? "" : theme.fg("dim", ctx.model.id);
       const top = spread(`${brand}  ${cwd}`, modelLabel, inner);
-      const hint = truncateToWidth(
-        theme.fg("dim", "/calm focus · /settings theme · ctrl+o expand tools"),
-        inner,
-        "…",
-      );
+      const hint = truncateToWidth(theme.fg("dim", "/calm focus · /settings theme"), inner, "…");
       return [`${pad}${top}`, `${pad}${hint}`];
     },
   }));
@@ -650,7 +667,49 @@ class YpiEditor extends CustomEditor {
     this.kb = keybindings;
   }
 
+  private handleTasksBarInput(data: string): boolean {
+    if (this.callbacks.isTasksBarSelected()) {
+      if (
+        this.kb.matches(data, "tui.editor.cursorUp") ||
+        matchesKey(data, "up") ||
+        matchesKey(data, "escape") ||
+        matchesKey(data, "ctrl+c")
+      ) {
+        this.callbacks.onSelectTasksBar(false);
+        return true;
+      }
+      if (
+        matchesKey(data, "return") ||
+        matchesKey(data, "space") ||
+        this.kb.matches(data, "tui.editor.cursorDown") ||
+        matchesKey(data, "down")
+      ) {
+        this.callbacks.onSelectTasksBar(false);
+        this.callbacks.onOpenTasks();
+        return true;
+      }
+      this.callbacks.onSelectTasksBar(false);
+      return false;
+    }
+    if (this.getText().length > 0 || this.isShowingAutocomplete()) {
+      return false;
+    }
+    if (this.kb.matches(data, "tui.editor.cursorDown") || matchesKey(data, "down")) {
+      return this.callbacks.onSelectTasksBar(true);
+    }
+    if (matchesKey(data, "ctrl+b")) {
+      return this.callbacks.onBackgroundForegroundTask();
+    }
+    return false;
+  }
+
   public override handleInput(data: string): void {
+    if (this.kb.matches(data, "app.tools.expand") || matchesKey(data, "ctrl+o")) {
+      return;
+    }
+    if (this.handleTasksBarInput(data)) {
+      return;
+    }
     if (this.kb.matches(data, "tui.input.submit") && !this.disableSubmit) {
       const trimmed = this.getText().trim();
       if (trimmed === "" && this.callbacks.canInterruptAndSend()) {
@@ -956,6 +1015,25 @@ export default function ypiTui(pi: ExtensionAPI): void {
     requestFooterRender?.();
   });
 
+  let tasksState: TasksStateEvent = { runningBackground: 0, runningForeground: 0, total: 0 };
+  let tasksBarSelected = false;
+  let unsubscribeTerminalInput: (() => void) | undefined;
+
+  pi.events.on(TASKS_STATE_EVENT, (data: unknown) => {
+    const parsed = parseTasksStateEvent(data);
+    if (parsed === undefined) return;
+    tasksState = parsed;
+    if (tasksState.runningBackground <= 0 && tasksBarSelected) {
+      tasksBarSelected = false;
+    }
+  });
+
+  pi.events.on(TASKS_BAR_SELECT_EVENT, (data: unknown) => {
+    const parsed = parseTasksBarSelectEvent(data);
+    if (parsed === undefined) return;
+    tasksBarSelected = parsed.selected;
+  });
+
   pi.events.on(CALM_EVENT, applyCalmEvent);
   pi.events.on(LEGACY_CALM_EVENT, applyCalmEvent);
 
@@ -1020,16 +1098,29 @@ export default function ypiTui(pi: ExtensionAPI): void {
                 ? theme.fg("warning", "◐")
                 : state.isError === true
                   ? theme.fg("error", "✗")
-                  : theme.fg("success", "✓");
+                  : state.backgroundedTask !== undefined
+                    ? theme.fg("mdLink", "↳")
+                    : theme.fg("success", "✓");
             const label = theme.bold(theme.fg("toolTitle", toolName));
             const subject = extractToolSubject(toolName, state.args, context.cwd);
             const meta = summarizeToolMeta(state);
-            const parts = [
-              `${margin}${rail} ${glyph} ${label}`,
-              ...(subject.length > 0 ? [theme.fg("muted", subject)] : []),
-              ...(meta !== undefined ? [theme.fg("dim", `· ${meta}`)] : []),
+            const prefix = `${margin}${rail} ${glyph} ${label}`;
+            const suffix = meta !== undefined ? ` ${theme.fg("dim", `· ${meta}`)}` : "";
+            if (subject.length === 0) {
+              return [truncateToWidth(`${prefix}${suffix}`, width, theme.fg("dim", "…"))];
+            }
+            const subjectBudget = width - visibleWidth(prefix) - visibleWidth(suffix) - 1;
+            if (subjectBudget <= 2) {
+              return [truncateToWidth(`${prefix}${suffix}`, width, theme.fg("dim", "…"))];
+            }
+            const fittedSubject = truncateToWidth(
+              theme.fg("muted", subject),
+              subjectBudget,
+              theme.fg("dim", "…"),
+            );
+            return [
+              truncateToWidth(`${prefix} ${fittedSubject}${suffix}`, width, theme.fg("dim", "…")),
             ];
-            return [truncateToWidth(parts.join(" "), width, theme.fg("dim", "…"))];
           },
           invalidate: () => undefined,
         };
@@ -1041,6 +1132,7 @@ export default function ypiTui(pi: ExtensionAPI): void {
         state.isError = context.isError;
         state.durationMs = context.durationMs;
         state.resultText = extractResultText(result.content);
+        state.backgroundedTask = parseBackgroundedTaskDetails(result.details);
 
         if (isHidingTools()) {
           return emptyComponent;
@@ -1126,6 +1218,26 @@ export default function ypiTui(pi: ExtensionAPI): void {
             exportWindow = false;
             repaintToolRows();
           }, 0);
+        },
+        isTasksBarSelected: () => tasksBarSelected,
+        onSelectTasksBar: (selected) => {
+          if (selected && tasksState.runningBackground <= 0) return false;
+          if (tasksBarSelected === selected) return selected;
+          tasksBarSelected = selected;
+          pi.events.emit(TASKS_BAR_SELECT_EVENT, { selected });
+          return true;
+        },
+        onOpenTasks: () => {
+          if (tasksState.runningBackground <= 0) return false;
+          tasksBarSelected = false;
+          pi.events.emit(TASKS_BAR_SELECT_EVENT, { selected: false });
+          pi.events.emit(TASKS_OPEN_EVENT, {});
+          return true;
+        },
+        onBackgroundForegroundTask: () => {
+          if (tasksState.runningForeground <= 0) return false;
+          pi.events.emit(TASKS_BACKGROUND_FOREGROUND_EVENT, {});
+          return true;
         },
       });
     });
@@ -1292,8 +1404,15 @@ export default function ypiTui(pi: ExtensionAPI): void {
     activity.reset();
     stopTicker();
     autoExit.onSessionStart(ctx);
+    unsubscribeTerminalInput?.();
+    unsubscribeTerminalInput = undefined;
+    tasksBarSelected = false;
     if (ctx.mode !== "tui" || !ctx.hasUI) return;
     ctx.ui.setWorkingVisible(false);
+    ctx.ui.setToolsExpanded(false);
+    unsubscribeTerminalInput = ctx.ui.onTerminalInput((data) =>
+      matchesKey(data, "ctrl+o") ? { consume: true } : undefined,
+    );
     installHeader(ctx);
     installEditor(ctx);
     installFooter(ctx);
@@ -1395,11 +1514,15 @@ export default function ypiTui(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", () => {
+    unsubscribeTerminalInput?.();
+    unsubscribeTerminalInput = undefined;
     autoExit.onSessionShutdown();
     activity.reset();
     stopTicker();
     toolRows.clear();
     queuedPrompts.length = 0;
     pendingInterruptAction = undefined;
+    tasksState = { runningBackground: 0, runningForeground: 0, total: 0 };
+    tasksBarSelected = false;
   });
 }

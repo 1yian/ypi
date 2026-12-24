@@ -23,7 +23,20 @@ import {
   SettingsManager,
   Theme,
   type ExtensionUIContext,
+  type ExtensionWidgetOptions,
+  type KeybindingsManager,
 } from "@earendil-works/pi-coding-agent";
+import {
+  KeybindingsManager as TuiKeybindingsManager,
+  stripTerminalSequences,
+  TUI_KEYBINDINGS,
+  TuiMainScreen,
+  type Component,
+  type EditorTheme,
+  type Terminal,
+  type TUI,
+  type TuiMouseEvent,
+} from "@earendil-works/pi-tui";
 import { OPTCHAT_COMPACTING_EVENT } from "../src/activity.ts";
 import {
   AsyncBashManager,
@@ -33,6 +46,7 @@ import {
   MAX_REMIND_AFTER_S,
   type TaskNotification,
 } from "../src/async-bash-manager.ts";
+import { TASKS_WIDGET_KEY } from "../src/async-bash-ui.ts";
 import { TASK_NOTIFICATION_CUSTOM_TYPE, TASK_REMINDER_CUSTOM_TYPE } from "../src/async-bash.ts";
 
 const ROOT = resolvePath(import.meta.dirname, "..");
@@ -236,7 +250,86 @@ function messageContentString(content: unknown): string {
   return typeof content === "string" ? content : "";
 }
 
-async function createExtensionHarness(dir: string, envOverrides: EnvOverrides = {}) {
+type EditorFactoryFn = NonNullable<Parameters<ExtensionUIContext["setEditorComponent"]>[0]>;
+type WidgetFactoryFn = (tui: TUI, theme: Theme) => Component & { readonly dispose?: () => void };
+type WidgetContent = string[] | WidgetFactoryFn | undefined;
+
+interface InteractivePanelComponent extends Component {
+  readonly handleInput?: (data: string) => void;
+  readonly dispose?: () => void;
+}
+
+interface InteractiveEditorComponent extends Component {
+  readonly handleInput: (data: string) => void;
+  readonly getText: () => string;
+}
+
+interface MountedWidget {
+  readonly component: Component & { readonly dispose?: () => void };
+  readonly placement: ExtensionWidgetOptions["placement"];
+}
+
+interface CustomPanelSession {
+  readonly component: InteractivePanelComponent;
+}
+
+function isInteractivePanel(value: unknown): value is InteractivePanelComponent {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof Reflect.get(value, "render") === "function"
+  );
+}
+
+function isInteractiveEditor(value: unknown): value is InteractiveEditorComponent {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof Reflect.get(value, "render") === "function" &&
+    typeof Reflect.get(value, "handleInput") === "function" &&
+    typeof Reflect.get(value, "getText") === "function"
+  );
+}
+
+function createHeadlessTerminal(): Terminal {
+  return {
+    start: noop,
+    stop: noop,
+    drainInput: () => Promise.resolve(),
+    write: noop,
+    columns: 100,
+    rows: 30,
+    kittyProtocolActive: false,
+    moveBy: noop,
+    hideCursor: noop,
+    showCursor: noop,
+    clearLine: noop,
+    clearFromCursor: noop,
+    clearScreen: noop,
+    setTitle: noop,
+    setProgress: noop,
+    setProgramStatus: noop,
+  };
+}
+
+function createEditorTheme(): EditorTheme {
+  return {
+    borderColor: (s: string) => s,
+    selectList: {
+      selectedPrefix: (s: string) => s,
+      selectedText: (s: string) => s,
+      description: (s: string) => s,
+      scrollInfo: (s: string) => s,
+      noMatch: (s: string) => s,
+    },
+  };
+}
+
+async function createExtensionHarness(
+  dir: string,
+  envOverrides: EnvOverrides = {},
+  extraExtensionPaths: readonly string[] = [],
+) {
   const prevDir = process.env["YPI_ASYNC_BASH_DIR"];
   const prevTimeout = process.env["YPI_ASYNC_BASH_TIMEOUT_S"];
   const prevRemind = process.env["YPI_ASYNC_BASH_REMIND_S"];
@@ -253,7 +346,7 @@ async function createExtensionHarness(dir: string, envOverrides: EnvOverrides = 
 
   const eventBus = createEventBus();
   const loaded = await discoverAndLoadExtensions(
-    [join(ROOT, "src", "async-bash.ts")],
+    [join(ROOT, "src", "async-bash.ts"), ...extraExtensionPaths],
     dir,
     join(dir, "agent"),
     eventBus,
@@ -284,8 +377,15 @@ async function createExtensionHarness(dir: string, envOverrides: EnvOverrides = 
 
   const sentMessages: SentExtensionMessage[] = [];
   const statuses = new Map<string, string | undefined>();
+  const widgets = new Map<string, MountedWidget>();
   const notifications: string[] = [];
-  let selectQueue: (string | undefined)[] = [];
+  const terminalInputListeners = new Set<Parameters<ExtensionUIContext["onTerminalInput"]>[0]>();
+  let editorFactory: EditorFactoryFn | undefined;
+  let headerComponent: Component | undefined;
+  let toolsExpanded = true;
+  let activePanel: CustomPanelSession | undefined;
+  const fakeTui: TUI = new TuiMainScreen(createHeadlessTerminal());
+  const keybindings = new TuiKeybindingsManager(TUI_KEYBINDINGS);
 
   runner.bindCore(
     {
@@ -339,13 +439,18 @@ async function createExtensionHarness(dir: string, envOverrides: EnvOverrides = 
   initTheme("dark");
   const dummyTheme = createDummyTheme();
   const ui: ExtensionUIContext = {
-    select: () => Promise.resolve(selectQueue.shift()),
+    select: () => Promise.resolve(undefined),
     confirm: () => Promise.resolve(false),
     input: () => Promise.resolve(undefined),
     notify(message: string) {
       notifications.push(message);
     },
-    onTerminalInput: () => noop,
+    onTerminalInput(handler) {
+      terminalInputListeners.add(handler);
+      return () => {
+        terminalInputListeners.delete(handler);
+      };
+    },
     setStatus(key: string, text: string | undefined) {
       statuses.set(key, text);
     },
@@ -353,24 +458,72 @@ async function createExtensionHarness(dir: string, envOverrides: EnvOverrides = 
     setWorkingVisible: noop,
     setWorkingIndicator: noop,
     setHiddenThinkingLabel: noop,
-    setWidget: noop,
+    setWidget(key: string, content: WidgetContent, options?: ExtensionWidgetOptions) {
+      const prev = widgets.get(key);
+      prev?.component.dispose?.();
+      if (content === undefined) {
+        widgets.delete(key);
+        return;
+      }
+      if (typeof content === "function") {
+        const component = content(fakeTui, dummyTheme);
+        widgets.set(key, { component, placement: options?.placement });
+      }
+    },
     setFooter: noop,
-    setHeader: noop,
+    setHeader(factory) {
+      headerComponent = factory === undefined ? undefined : factory(fakeTui, dummyTheme);
+    },
     setTitle: noop,
-    custom: () => Promise.reject(new Error("custom UI not used")),
+    custom<T>(
+      factory: (
+        tui: TUI,
+        theme: Theme,
+        kb: KeybindingsManager,
+        done: (result: T) => void,
+      ) =>
+        | (Component & { readonly dispose?: () => void })
+        | Promise<Component & { readonly dispose?: () => void }>,
+    ): Promise<T> {
+      return new Promise<T>((resolve) => {
+        let comp: InteractivePanelComponent | undefined;
+        const done = (result: T): void => {
+          comp?.dispose?.();
+          activePanel = undefined;
+          resolve(result);
+        };
+        const created: unknown = Reflect.apply(factory, undefined, [
+          fakeTui,
+          dummyTheme,
+          keybindings,
+          done,
+        ]);
+        void Promise.resolve(created).then((resolved) => {
+          if (isInteractivePanel(resolved)) {
+            comp = resolved;
+            activePanel = { component: comp };
+          }
+          return undefined;
+        });
+      });
+    },
     pasteToEditor: noop,
     setEditorText: noop,
     getEditorText: () => "",
     editor: () => Promise.resolve(undefined),
     addAutocompleteProvider: noop,
-    setEditorComponent: noop,
-    getEditorComponent: () => undefined,
+    setEditorComponent(factory: EditorFactoryFn | undefined) {
+      editorFactory = factory;
+    },
+    getEditorComponent: () => editorFactory,
     theme: dummyTheme,
     getAllThemes: () => [],
     getTheme: () => dummyTheme,
     setTheme: () => ({ success: false }),
-    getToolsExpanded: () => false,
-    setToolsExpanded: noop,
+    getToolsExpanded: () => toolsExpanded,
+    setToolsExpanded(expanded: boolean) {
+      toolsExpanded = expanded;
+    },
   };
   runner.setUIContext(ui, "tui");
   await runner.emit({ type: "session_start", reason: "startup" });
@@ -392,9 +545,30 @@ async function createExtensionHarness(dir: string, envOverrides: EnvOverrides = 
     eventBus,
     sentMessages,
     statuses,
+    widgets,
     notifications,
-    setSelectQueue(items: (string | undefined)[]) {
-      selectQueue = [...items];
+    dummyTheme,
+    fakeTui,
+    keybindings,
+    bashTool,
+    terminalInputListeners,
+    getToolsExpanded: () => toolsExpanded,
+    getHeaderText(width = 100): string {
+      if (headerComponent === undefined) return "";
+      return headerComponent
+        .render(width)
+        .map((line) => stripTerminalSequences(line))
+        .join("\n");
+    },
+    getEditorFactory: () => editorFactory,
+    getActivePanel: () => activePanel,
+    renderTasksWidget(width = 100): string | undefined {
+      const mounted = widgets.get(TASKS_WIDGET_KEY);
+      if (mounted === undefined) return undefined;
+      return mounted.component
+        .render(width)
+        .map((line) => stripTerminalSequences(line))
+        .join("\n");
     },
     executeBash(
       params: {
@@ -484,7 +658,9 @@ void test("foreground timeout auto-backgrounds without interrupting the process 
     const taskId = extractTag(xml, "id");
     const outputFile = extractTag(xml, "output_file");
     assert.equal(extractTag(xml, "remind_after"), "disabled");
-    assert.equal(harness.statuses.get("tasks"), "bg: 1 running");
+    const widgetText = harness.renderTasksWidget();
+    assert.ok(widgetText !== undefined && widgetText.includes("1 background task"));
+    assert.equal(harness.widgets.get(TASKS_WIDGET_KEY)?.placement, "belowEditor");
 
     await waitForCondition(() => harness.sentMessages.length === 1);
     const notif = harness.sentMessages[0];
@@ -500,7 +676,7 @@ void test("foreground timeout auto-backgrounds without interrupting the process 
     const fullLog = readFileSync(outputFile, "utf8");
     assert.ok(fullLog.includes("before-timeout"));
     assert.ok(fullLog.includes("after-timeout"));
-    assert.equal(harness.statuses.get("tasks"), undefined);
+    assert.equal(harness.widgets.get(TASKS_WIDGET_KEY), undefined);
 
     const longerOk = await harness.executeBash({
       command: "sleep 0.4; echo finished-within-override",
@@ -544,7 +720,8 @@ void test("explicit background execution, failure notification, concurrent tasks
     const id2 = extractTag(extractText(r2.content), "id");
     const id3 = extractTag(extractText(r3.content), "id");
     assert.equal(extractTag(extractText(r1.content), "reason"), "explicit");
-    assert.equal(harness.statuses.get("tasks"), "bg: 3 running");
+    const widgetText = harness.renderTasksWidget();
+    assert.ok(widgetText !== undefined && widgetText.includes("3 background tasks"));
 
     const listed = await harness.executeTask({ action: "list" });
     const listText = extractText(listed.content);
@@ -566,13 +743,35 @@ void test("explicit background execution, failure notification, concurrent tasks
 
     const tasksCmd = harness.runner.getCommand("tasks");
     assert.ok(tasksCmd !== undefined, "/tasks command must be registered");
-    const listedAfterResult = await harness.executeTask({ action: "list" });
-    const listedAfter = extractText(listedAfterResult.content);
-    const lineForId3 = listedAfter.split("\n").find((line) => line.startsWith(id3));
-    assert.ok(lineForId3 !== undefined);
-    harness.setSelectQueue([lineForId3, "Stop task"]);
-    await tasksCmd.handler("", harness.runner.createCommandContext());
-    assert.ok(harness.notifications.some((n) => n.includes(`Stopped task ${id3}`)));
+    const panelPromise = tasksCmd.handler("", harness.runner.createCommandContext());
+    await waitForCondition(() => harness.getActivePanel() !== undefined);
+    const panel = harness.getActivePanel();
+    assert.ok(panel !== undefined);
+
+    const renderedList = panel.component
+      .render(100)
+      .map((line) => stripTerminalSequences(line))
+      .join("\n");
+    assert.ok(renderedList.includes("Background tasks"));
+    assert.ok(renderedList.includes(id3));
+    assert.equal(harness.widgets.get(TASKS_WIDGET_KEY), undefined);
+
+    panel.component.handleInput?.("k");
+    const renderedConfirm = panel.component
+      .render(100)
+      .map((line) => stripTerminalSequences(line))
+      .join("\n");
+    assert.ok(renderedConfirm.includes(`Press k again to stop task ${id3}`));
+
+    panel.component.handleInput?.("k");
+    const renderedStopped = panel.component
+      .render(100)
+      .map((line) => stripTerminalSequences(line))
+      .join("\n");
+    assert.ok(renderedStopped.includes(`Stopped task ${id3}`));
+
+    panel.component.handleInput?.("\u001B");
+    await panelPromise;
 
     await delay(150);
     assert.equal(
@@ -580,7 +779,7 @@ void test("explicit background execution, failure notification, concurrent tasks
       2,
       "explicitly stopped task must not emit a completion notification",
     );
-    assert.equal(harness.statuses.get("tasks"), undefined);
+    assert.equal(harness.widgets.get(TASKS_WIDGET_KEY), undefined);
 
     await harness.runner.emit({ type: "session_shutdown", reason: "quit" });
   } finally {
@@ -944,6 +1143,218 @@ void test("lifecycle race conditions never double-notify or leak state", async (
     );
   } finally {
     manager.shutdown();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+void test("Claude Code-style TUI shows below-editor strip, live output panel via down arrow, ctrl+b backgrounding, and subtle chat indication", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ypi-ab-ui-"));
+  const outputDir = join(dir, "tasks");
+  const harness = await createExtensionHarness(dir, { YPI_ASYNC_BASH_DIR: outputDir }, [
+    join(ROOT, "src", "tui.ts"),
+  ]);
+  try {
+    const editorFactory = harness.getEditorFactory();
+    assert.ok(editorFactory !== undefined, "tui.ts must install custom editor");
+    const rawEditor: unknown = Reflect.apply(editorFactory, undefined, [
+      harness.fakeTui,
+      createEditorTheme(),
+      harness.keybindings,
+    ]);
+    assert.ok(isInteractiveEditor(rawEditor), "editor must be interactive");
+    const editor = rawEditor;
+
+    assert.equal(harness.getToolsExpanded(), false, "session_start must force tools collapsed");
+    const headerText = harness.getHeaderText(100);
+    assert.equal(headerText.includes("ctrl+o"), false, "header must not advertise ctrl+o");
+
+    let ctrlOConsumed = false;
+    for (const listener of harness.terminalInputListeners) {
+      if (listener("\u000F")?.consume === true) ctrlOConsumed = true;
+    }
+    assert.equal(ctrlOConsumed, true, "onTerminalInput must swallow ctrl+o");
+    let kittyCtrlOConsumed = false;
+    for (const listener of harness.terminalInputListeners) {
+      if (listener("\u001B[111;5u")?.consume === true) kittyCtrlOConsumed = true;
+    }
+    assert.equal(kittyCtrlOConsumed, true, "onTerminalInput must swallow Kitty ctrl+o");
+
+    const bgRes = await harness.executeBash({
+      command:
+        "echo live-line-alpha; sleep 0.12; echo live-line-beta; sleep 0.12; echo live-line-gamma; sleep 30",
+      run_in_background: true,
+      remind_after: null,
+    });
+    const bgId = extractTag(extractText(bgRes.content), "id");
+
+    await waitForCondition(() => {
+      const text = harness.renderTasksWidget(100);
+      return text !== undefined && text.includes("live-line-alpha");
+    });
+    const widgetLine = harness.renderTasksWidget(100);
+    assert.ok(widgetLine !== undefined);
+    assert.ok(widgetLine.includes("1 background task"));
+    assert.ok(widgetLine.includes(bgId));
+    assert.ok(widgetLine.includes("↓ to select"));
+
+    const toolRenderers = harness.runner.resolveToolRenderers("bash", () => ({
+      ...(harness.bashTool.renderCall !== undefined
+        ? { renderCall: harness.bashTool.renderCall }
+        : {}),
+      ...(harness.bashTool.renderResult !== undefined
+        ? { renderResult: harness.bashTool.renderResult }
+        : {}),
+    }));
+    assert.ok(toolRenderers?.renderCall !== undefined);
+    assert.ok(toolRenderers.renderResult !== undefined);
+
+    const sharedState: Record<string, unknown> = {};
+    const renderCtx = {
+      args: {
+        command:
+          "echo live-line-alpha; sleep 0.12; echo live-line-beta; sleep 0.12; echo live-line-gamma; sleep 30",
+        run_in_background: true,
+      },
+      toolCallId: "tc-bg-1",
+      invalidate: noop,
+      lastComponent: undefined,
+      state: sharedState,
+      cwd: dir,
+      executionStarted: true,
+      argsComplete: true,
+      isPartial: false,
+      expanded: false,
+      showImages: false,
+      isError: false,
+      durationMs: 12,
+      outputPad: 0,
+      keyText: () => "",
+      keyHint: () => "",
+    };
+    const callComp = toolRenderers.renderCall(renderCtx.args, harness.dummyTheme, renderCtx);
+    toolRenderers.renderResult(
+      bgRes,
+      { expanded: false, isPartial: false },
+      harness.dummyTheme,
+      renderCtx,
+    );
+    const collapsedRow = callComp
+      .render(100)
+      .map((line) => stripTerminalSequences(line))
+      .join("\n");
+    assert.ok(collapsedRow.includes("↳"), `expected subtle ↳ glyph, got: ${collapsedRow}`);
+    assert.ok(
+      collapsedRow.includes(`backgrounded (${bgId})`),
+      `expected subtle backgrounded label, got: ${collapsedRow}`,
+    );
+    assert.equal(collapsedRow.includes("lines"), false);
+    assert.equal(collapsedRow.includes("<task-backgrounded>"), false);
+
+    editor.handleInput("\u001B[B");
+    const selectedStrip = harness.renderTasksWidget(100);
+    assert.ok(selectedStrip !== undefined);
+    assert.ok(selectedStrip.includes("▸"), `down arrow must select bottom strip: ${selectedStrip}`);
+    assert.ok(selectedStrip.includes("Enter inspect"));
+    assert.equal(
+      harness.getActivePanel(),
+      undefined,
+      "first down arrow selects bar before opening",
+    );
+
+    editor.handleInput("\u001B[A");
+    const unselectedStrip = harness.renderTasksWidget(100);
+    assert.ok(unselectedStrip !== undefined);
+    assert.equal(unselectedStrip.includes("▸"), false, "up arrow returns focus to prompt");
+
+    editor.handleInput("\u001B[B");
+    editor.handleInput("h");
+    assert.equal(editor.getText(), "h", "typing while bar selected returns to editor seamlessly");
+    assert.equal(harness.renderTasksWidget(100)?.includes("▸"), false);
+    editor.handleInput("\u007F");
+
+    editor.handleInput("\u001B[B");
+    editor.handleInput("\r");
+    await waitForCondition(() => harness.getActivePanel() !== undefined);
+    const panel = harness.getActivePanel();
+    assert.ok(panel !== undefined);
+
+    await waitForCondition(() => {
+      const listText = panel.component
+        .render(100)
+        .map((line) => stripTerminalSequences(line))
+        .join("\n");
+      return listText.includes("live-line-gamma") && listText.includes("● live");
+    });
+
+    panel.component.handleInput?.("\r");
+    const detailText = panel.component
+      .render(100)
+      .map((line) => stripTerminalSequences(line))
+      .join("\n");
+    assert.ok(detailText.includes(`Task ${bgId}`));
+    assert.ok(detailText.includes("live-line-alpha"));
+    assert.ok(detailText.includes("live-line-beta"));
+    assert.ok(detailText.includes("live-line-gamma"));
+    assert.ok(detailText.includes("● live"));
+
+    panel.component.handleInput?.("\u001B[D");
+    const backToList = panel.component
+      .render(100)
+      .map((line) => stripTerminalSequences(line))
+      .join("\n");
+    assert.ok(backToList.includes("Background tasks"));
+
+    panel.component.handleInput?.("\u001B");
+    await waitForCondition(
+      () =>
+        harness.getActivePanel() === undefined &&
+        harness.widgets.get(TASKS_WIDGET_KEY) !== undefined,
+    );
+
+    const mountedWidget = harness.widgets.get(TASKS_WIDGET_KEY);
+    assert.ok(mountedWidget !== undefined);
+    const baseMouse: Omit<TuiMouseEvent, "type"> = {
+      button: "left",
+      x: 4,
+      y: 0,
+      screenX: 4,
+      screenY: 28,
+      width: 100,
+      height: 1,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    };
+    const pressRes = mountedWidget.component.handleMouse?.({ ...baseMouse, type: "press" });
+    assert.equal(pressRes?.handled, true, "bottom strip must handle mouse press");
+    const clickRes = mountedWidget.component.handleMouse?.({ ...baseMouse, type: "click" });
+    assert.equal(clickRes?.handled, true, "bottom strip must open panel on mouse click");
+    await waitForCondition(() => harness.getActivePanel() !== undefined);
+    const panelFromClick = harness.getActivePanel();
+    assert.ok(panelFromClick !== undefined);
+
+    panelFromClick.component.handleInput?.("k");
+    panelFromClick.component.handleInput?.("k");
+    panelFromClick.component.handleInput?.("\u001B");
+    await waitForCondition(() => harness.getActivePanel() === undefined);
+    assert.equal(harness.widgets.get(TASKS_WIDGET_KEY), undefined);
+
+    const fgPromise = harness.executeBash({
+      command: "sleep 30",
+      timeout: 60,
+      remind_after: null,
+    });
+    await delay(50);
+    editor.handleInput("\u0002");
+    const fgBackgrounded = await fgPromise;
+    const fgXml = extractText(fgBackgrounded.content);
+    assert.ok(fgXml.includes("<task-backgrounded>"));
+    assert.equal(extractTag(fgXml, "reason"), "user_input");
+    const fgId = extractTag(fgXml, "id");
+    await harness.executeTask({ action: "stop", id: fgId });
+
+    await harness.runner.emit({ type: "session_shutdown", reason: "quit" });
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
