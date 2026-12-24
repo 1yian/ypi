@@ -224,7 +224,11 @@ ${source}
 export const tooLong = (size: number, cut: string) => `Too long: your line is ${size} bytes, over the 512-byte limit. Write
 the whole line again for the same <input>, cutting just enough of the
 least valuable items to fit before this cut:
-${cut}| ← LIMIT`;
+${cut}| ← LIMIT
+Leaving items out to fit is expected: never decline, explain or ask.`;
+export const NOT_A_LINE = `That reply is not a summary of <input>. Write the summary line for the same <input>, at most
+512 bytes, starting with a kind tag such as "user:" or "talk:". Leaving out the least valuable items to fit is
+expected: never decline, explain or ask. Output only the line.`;
 
 // System prompt of the handoff a connected conversation (a user chatting with a subagent in a second window) leaves
 // for the main agent; the transcript follows as the user message.

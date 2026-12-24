@@ -2,7 +2,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { clampThinkingLevel, isRetryableAssistantError, type Api, type AssistantMessage, type Message, type Model } from '@earendil-works/pi-ai';
 import type { ThinkingLevel } from '@earendil-works/pi-agent-core';
 import type { ModelRegistry } from '@earendil-works/pi-coding-agent';
-import { COMPACT, compaction, IMPORT_GUIDANCE, tooLong } from './prompts.ts';
+import { COMPACT, compaction, IMPORT_GUIDANCE, NOT_A_LINE, tooLong } from './prompts.ts';
 import { bytes, cut, Refused, type Compressor } from './memory.ts';
 import { cachePayload, splitView } from './cache.ts';
 import { DEFAULT_SETTINGS } from './settings.ts';
@@ -23,6 +23,9 @@ export const reasoningFor = (model: Model<Api>, level: ThinkingLevel) => {
   const thinking = clampThinkingLevel(model, level);
   return thinking === 'off' ? undefined : thinking;
 };
+const WRAPPER = /^\s*<\/?[a-z][a-z-]*>:?\s*|\s*<\/[a-z][a-z-]*>\s*$/g;
+const REFUSAL = /^(?:I|I['’][a-z]+|Sorry|Unfortunately|Compaction failed)\b/;
+const SHORTEST_MERGE = 100;
 const WARM_MS = 4 * 60_000; // Anthropic's short cache lives 5 minutes from its last use.
 
 /** Parallel calls can't read a cache entry that isn't written yet, so one call primes a cold prefix and the rest wait until it answers.
@@ -137,8 +140,12 @@ export function createCompressor(registry: ModelRegistry, choice: () => ModelCho
       // A reply cut off at the token limit, or one that calls a tool, is no summary: ask again.
       if (reply.stopReason === 'length' || reply.content.some(c => c.type === 'toolCall')) continue;
       // The compactions' view shows each line under its id+n| head, which a line can copy.
-      const line = reply.content.filter(c => c.type === 'text').map(c => c.text).join('').trim().replace(/^\d+\+\d+\|\s*/, '');
-      if (!line) throw new Refused('Compactor returned no text.');
+      const line = reply.content.filter(c => c.type === 'text').map(c => c.text).join('').trim().replace(/^\d+\+\d+\|\s*/, '').replace(WRAPPER, '');
+      if (!line || REFUSAL.test(line) || (input.part.l > 0 && bytes(line) < SHORTEST_MERGE)) {
+        if (reply.content.length) messages.push(reply);
+        messages.push({ role: 'user', content: NOT_A_LINE, timestamp: Date.now() });
+        continue;
+      }
       tries.push(line);
       // A merge of two short lines can come back nearly as big as both, so a line must also shrink what it replaces.
       if (bytes(line) <= accepted() && bytes(line) < bytes(input.source)) break;
