@@ -408,7 +408,7 @@ void test("footer shows OptChat active context instead of raw Pi history after f
 
     const afterSuccess = harness.getScreenText();
     assert.ok(
-      afterSuccess.includes(" 5% ─"),
+      afterSuccess.includes(" 5% "),
       `expected footer to reflect provider-reported OptChat usage, got:\n${afterSuccess}`,
     );
 
@@ -418,10 +418,10 @@ void test("footer shows OptChat active context instead of raw Pi history after f
 
     const afterFold = harness.getScreenText();
     assert.ok(
-      !afterFold.includes(" 5% ─"),
+      !afterFold.includes(" 5% "),
       `footer must drop from pre-fold 51k after /fold, got:\n${afterFold}`,
     );
-    assert.ok(afterFold.includes(" <1% ─"));
+    assert.ok(afterFold.includes(" <1% "));
 
     await harness.runner.emitInput("read runtime.ts", undefined, "interactive");
     const before2 = await harness.runner.emitBeforeAgentStart(
@@ -477,7 +477,7 @@ void test("footer shows OptChat active context instead of raw Pi history after f
 
     const afterToolResult = harness.getScreenText();
     assert.ok(
-      afterToolResult.includes(" 6% ─"),
+      afterToolResult.includes(" 6% "),
       `footer must include trailing tool result tokens on top of OptChat usage, got:\n${afterToolResult}`,
     );
 
@@ -511,7 +511,7 @@ void test("footer shows OptChat active context instead of raw Pi history after f
 
     const afterTimeout = harness.getScreenText();
     assert.ok(
-      afterTimeout.includes(" 6% ─"),
+      afterTimeout.includes(" 6% "),
       `footer must stay at OptChat context after failed request context_edit, got:\n${afterTimeout}`,
     );
     assert.ok(
@@ -535,7 +535,7 @@ void test("footer shows OptChat active context instead of raw Pi history after f
       !afterResume.includes("100%") && !afterResume.includes("150%"),
       `resumed footer after trailing context_edit must not show raw Pi blowup, got:\n${afterResume}`,
     );
-    assert.ok(afterResume.includes(" <1% ─"));
+    assert.ok(afterResume.includes(" <1% "));
   } finally {
     if (harness !== undefined) await harness.shutdown();
     if (resumed !== undefined) await resumed.shutdown();
@@ -590,7 +590,7 @@ void test("footer still renders Pi context usage when OptChat is not active", as
 
     const rendered = harness.getScreenText();
     assert.ok(
-      rendered.includes(" 13% ─"),
+      rendered.includes(" 13% "),
       `plain Pi footer must preserve Pi getContextUsage(), got:\n${rendered}`,
     );
   } finally {
@@ -674,7 +674,7 @@ void test("a long turn folds on the provider's real token count before it reache
     const folded = await reply("c", 975_000);
     assert.equal(folded.includes(`"text":"${early}"`), false, "the early step moved into memory");
     assert.ok(folded.includes('"text":"c"'), "the latest step stays word for word");
-    assert.ok(harness.getScreenText().includes(" <1% ─"), harness.getScreenText());
+    assert.ok(harness.getScreenText().includes(" <1% "), harness.getScreenText());
     assert.deepEqual(harness.errorNotifications, []);
   } finally {
     if (harness !== undefined) await harness.shutdown();

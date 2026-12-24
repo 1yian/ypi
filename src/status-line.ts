@@ -1,9 +1,20 @@
 import { basename } from "node:path";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { effortMeter, fit, shortModel, sparkline, spread, type Theme } from "./visuals.ts";
+import {
+  effortMeter,
+  fit,
+  meter,
+  shortModel,
+  sparkline,
+  spread,
+  tokenCount,
+  type Theme,
+} from "./visuals.ts";
 
 const GAP = "   ";
 const SPARK_WIDTH = 8;
+const METER_WIDE = 24;
+const METER_NARROW = 10;
 const QUIET_BRANCHES = new Set(["main", "master", "detached", "HEAD"]);
 
 export interface ModelStatus {
@@ -15,7 +26,15 @@ export interface ModelStatus {
   readonly fast: boolean;
 }
 
+export interface ContextStatus {
+  readonly tokens: number | null;
+  readonly window: number | undefined;
+  readonly ratio: number | null;
+  readonly shown: number;
+}
+
 export interface StatusLine {
+  readonly context: ContextStatus;
   readonly profile: string | undefined;
   readonly cwd: string;
   readonly branch: string | null;
@@ -76,6 +95,17 @@ function renderCache(theme: Theme, ratio: number | undefined): string {
   return `${theme.fg(token, `${Math.round(ratio * 100)}%`)}${theme.fg("dim", " CHR")}`;
 }
 
+function renderContext(theme: Theme, context: ContextStatus, width: number): string {
+  const { tokens, window, ratio, shown } = context;
+  const percent = (ratio ?? 0) * 100;
+  const token = percent > 90 ? "error" : percent > 70 ? "warning" : "text";
+  const value =
+    ratio === null ? "–" : `${percent > 0 && percent < 1 ? "<1" : Math.round(percent)}%`;
+  const used = tokens === null ? "–" : tokenCount(tokens);
+  const amount = window === undefined ? "" : theme.fg("dim", ` ${used}/${tokenCount(window)}`);
+  return `${theme.fg("dim", "ctx")} ${meter(theme, shown, width)} ${theme.fg(token, value)}${amount}`;
+}
+
 export function renderStatusLine(theme: Theme, status: StatusLine, width: number): string[] {
   if (width <= 0) return [];
   const margin = width >= 24 ? "  " : "";
@@ -85,20 +115,27 @@ export function renderStatusLine(theme: Theme, status: StatusLine, width: number
   const model = renderModel(theme, status.model);
   const cost = theme.fg("text", `$${status.cost.toFixed(2)}`);
   const cache = renderCache(theme, status.cacheHitRatio);
-  const stats = (withSparkline: boolean): string =>
-    [renderRate(theme, status, withSparkline), cache, cost, model].join(GAP);
-  const left = notices.length > 0 ? `${place}${GAP}${notices}` : place;
+  const context = (barWidth: number): string => renderContext(theme, status.context, barWidth);
+  const join = (parts: readonly string[]): string =>
+    parts.filter((part) => part.length > 0).join(GAP);
+  const stats = (barWidth: number, withSparkline: boolean): string =>
+    join([context(barWidth), renderRate(theme, status, withSparkline), cache, cost, model]);
+  const left = join([place, notices]);
 
-  const candidates = [stats(true), stats(false)];
-  const single = candidates.find(
-    (right) => visibleWidth(left) + GAP.length + visibleWidth(right) <= inner,
-  );
+  const layouts = [stats(METER_WIDE, true), stats(METER_NARROW, true), stats(METER_NARROW, false)];
+  const beside = (start: string): string | undefined =>
+    layouts.find((right) => visibleWidth(start) + GAP.length + visibleWidth(right) <= inner);
+  const single = beside(left);
   if (single !== undefined) return [`${margin}${spread(left, single, inner)}`];
-  if (visibleWidth(place) + GAP.length + visibleWidth(stats(false)) <= inner) {
-    return [`${margin}${spread(place, stats(false), inner)}`, `${margin}${fit(notices, inner)}`];
+  const quiet = beside(place);
+  if (quiet !== undefined) {
+    return [`${margin}${spread(place, quiet, inner)}`, `${margin}${fit(notices, inner)}`];
   }
-  return [
-    `${margin}${spread(left, model, inner)}`,
-    `${margin}${fit([renderRate(theme, status, false), cache, cost].join(GAP), inner)}`,
-  ];
+  const usage = join([renderRate(theme, status, false), cache, cost]);
+  const first = `${margin}${spread(left, model, inner)}`;
+  const paired = spread(context(METER_NARROW), usage, inner);
+  if (visibleWidth(context(METER_NARROW)) + GAP.length + visibleWidth(usage) <= inner) {
+    return [first, `${margin}${paired}`];
+  }
+  return [first, ...[context(METER_NARROW), usage].map((row) => `${margin}${fit(row, inner)}`)];
 }

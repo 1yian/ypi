@@ -55,7 +55,7 @@ export function effortMeter(theme: Theme, level: string): string {
   ).join("");
 }
 
-type PaintColor = Theme["colors"][ForegroundToken];
+export type PaintColor = Theme["colors"][ForegroundToken];
 
 export function blend(from: PaintColor, to: PaintColor, amount: number): PaintColor {
   return mixColors(from, to, Math.max(0, Math.min(1, amount)), "srgb");
@@ -69,18 +69,19 @@ function heatColor(theme: Theme, ratio: number) {
   return mixColors(theme.colors.warning, theme.colors.error, (bounded - 0.6) / 0.4);
 }
 
-export function gradientLine(theme: Theme, ratio: number | null, width: number): string {
-  if (width <= 0) return "";
-  const bounded = Math.max(0, Math.min(1, ratio ?? 0));
-  const halves = bounded > 0 ? Math.max(1, Math.round(bounded * width * 2)) : 0;
-  let output = "";
-  for (let i = 0; i < width; i += 1) {
-    const color = heatColor(theme, i / Math.max(1, width - 1));
-    if (halves >= (i + 1) * 2) output += theme.style("━", { fg: color });
-    else if (halves === i * 2 + 1) output += theme.style("╸", { fg: color });
-    else output += theme.fg("border", "─");
-  }
-  return output;
+export function meter(theme: Theme, ratio: number, width: number): string {
+  const bounded = Math.max(0, Math.min(1, ratio));
+  const filled = bounded > 0 ? Math.max(0.6, bounded * width) : 0;
+  const color = heatColor(theme, bounded);
+  return Array.from({ length: width }, (_, index) =>
+    theme.style("▄", { fg: blend(theme.colors.border, color, filled - index) }),
+  ).join("");
+}
+
+export function tokenCount(tokens: number): string {
+  if (tokens < 1000) return String(tokens);
+  if (tokens < 999_500) return `${Math.round(tokens / 1000)}k`;
+  return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/u, "")}M`;
 }
 
 export function remainingBar(theme: Theme, remainingPercent: number, width: number): string {

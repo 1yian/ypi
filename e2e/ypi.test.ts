@@ -733,11 +733,13 @@ void test("Pi isolated extension loading hides all tool calls in calm mode, sail
     editorHolder.current = editorRaw;
 
     const idleCalmLines = editorRaw.render(90).map((line) => stripTerminalSequences(line));
-    const shipIdle = idleCalmLines.slice(0, 2).join("\n");
-    const bodyIdle = idleCalmLines[2] ?? "";
+    const bodyIdle = idleCalmLines[3] ?? "";
     const bottomIdle = idleCalmLines.at(-1) ?? "";
-    assert.ok(shipIdle.includes("◿│◣"), `calm mode sails a ship, got:\n${shipIdle}`);
-    assert.ok(shipIdle.includes("╲▁▁▁╱"));
+    assert.deepEqual(
+      idleCalmLines.slice(0, 3).map((line) => line.slice(3, 10)),
+      ["   \u{E0BA}   ", "  \u{E0BA}█\u{E0B8}  ", "\u{E0BE}█████\u{E0BC}"],
+      "calm mode anchors a whole sailboat above the composer",
+    );
     assert.ok(bodyIdle.includes("│"));
     assert.ok(!bodyIdle.includes("┃"), "editor rail must match thin ╭/╰ corners with │");
     assert.ok(bottomIdle.includes("╰"));
@@ -781,7 +783,7 @@ void test("Pi isolated extension loading hides all tool calls in calm mode, sail
     isIdleState = false;
     await runner.emit({ type: "agent_start" });
     const calmThinking = stripTerminalSequences(editorRaw.render(90).slice(0, 2).join("\n"));
-    assert.ok(calmThinking.includes("◿│◣"));
+    assert.ok(calmThinking.includes("\u{E0BA}█\u{E0B8}"));
     assert.match(calmThinking, /0:0\d/u);
 
     queuedSteerText = "stop and do this instead";

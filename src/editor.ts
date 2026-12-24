@@ -8,30 +8,16 @@ import {
 } from "@earendil-works/pi-tui";
 import type { ActivitySnapshot } from "./activity.ts";
 import { phaseRailToken, renderActivityBorder } from "./activity-renderer.ts";
-import { SHIP_MIN_WIDTH, type Ship } from "./ship.ts";
-import {
-  clock,
-  fit,
-  gradientLine,
-  pad,
-  thinkingToken,
-  type ForegroundToken,
-  type Theme,
-} from "./visuals.ts";
+import { SHIP_MIN_WIDTH, SHIP_SKY_ROWS, type Ship } from "./ship.ts";
+import { clock, fit, pad, thinkingToken, type ForegroundToken, type Theme } from "./visuals.ts";
 
 const FRAME_MIN_WIDTH = 12;
-
-interface ContextGauge {
-  readonly ratio: number | null;
-  readonly shown: number;
-}
 
 export interface YpiEditorCallbacks {
   readonly getTheme: () => Theme;
   readonly getThinkingLevel: () => string;
   readonly isCalmActive: () => boolean;
   readonly getShip: () => Ship;
-  readonly getContextGauge: () => ContextGauge;
   readonly getActivitySnapshot: () => ActivitySnapshot;
   readonly getProvider: () => string | undefined;
   readonly getAnimationTick: () => number;
@@ -154,13 +140,12 @@ export class YpiEditor extends CustomEditor {
     return this.callbacks.isCalmActive() && width >= SHIP_MIN_WIDTH;
   }
 
-  private shipRows(width: number, hiddenLineCount: number): readonly [string, string] {
+  private shipRows(width: number, hiddenLineCount: number): string[] {
     const theme = this.callbacks.getTheme();
     const { phase, startedAt } = this.callbacks.getActivitySnapshot();
     const elapsed = phase === "idle" || startedAt === 0 ? "" : clock(Date.now() - startedAt);
     const note = hiddenLineCount > 0 ? `↑${hiddenLineCount}` : elapsed;
-    const scene = this.callbacks.getShip().render(theme, width, theme.fg("dim", note));
-    return [scene.sky, scene.water];
+    return this.callbacks.getShip().render(theme, width, theme.fg("dim", note));
   }
 
   public override renderTopBorder(width: number, hiddenLineCount: number): string {
@@ -184,11 +169,7 @@ export class YpiEditor extends CustomEditor {
     if (this.getText().length === 0 && this.callbacks.canInterruptAndSend()) {
       return theme.fg("accent", "⏎ interrupt & send");
     }
-    const { ratio } = this.callbacks.getContextGauge();
-    if (ratio === null) return "";
-    const token = ratio > 0.9 ? "error" : ratio > 0.7 ? "warning" : "muted";
-    const percent = ratio * 100;
-    return theme.fg(token, `${percent > 0 && percent < 1 ? "<1" : Math.round(percent)}%`);
+    return "";
   }
 
   public override renderBottomBorder(width: number, hiddenLineCount: number): string {
@@ -198,8 +179,7 @@ export class YpiEditor extends CustomEditor {
     const tail = tag.length > 0 ? ` ${tag} ${theme.fg("border", "─")}` : "";
     const span = width + this.bleed;
     const room = Math.max(0, span - visibleWidth(tail));
-    const { shown } = this.callbacks.getContextGauge();
-    this.bottomBorder = truncateToWidth(gradientLine(theme, shown, room) + tail, span, "");
+    this.bottomBorder = truncateToWidth(theme.fg("border", "─".repeat(room)) + tail, span, "");
     return this.bottomBorder;
   }
 
@@ -229,7 +209,7 @@ export class YpiEditor extends CustomEditor {
     event: Parameters<CustomEditor["handleMouse"]>[0],
   ): ReturnType<CustomEditor["handleMouse"]> {
     if (event.width < FRAME_MIN_WIDTH) return super.handleMouse(event);
-    const skyRows = this.showsShip(event.width) ? 1 : 0;
+    const skyRows = this.showsShip(event.width) ? SHIP_SKY_ROWS : 0;
     if (event.y < skyRows) return undefined;
     return super.handleMouse({
       ...event,

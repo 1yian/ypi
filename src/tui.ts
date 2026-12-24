@@ -22,7 +22,12 @@ import { CALM_EVENT, LEGACY_CALM_EVENT, loadCalmPreference, parseCalmEvent } fro
 import { readDreamIndicator } from "./dream-store.ts";
 import { YpiEditor } from "./editor.ts";
 import { createShip, SHIP_TICK_MS } from "./ship.ts";
-import { renderStatusLine, type ModelStatus, type StatusLine } from "./status-line.ts";
+import {
+  type ContextStatus,
+  renderStatusLine,
+  type ModelStatus,
+  type StatusLine,
+} from "./status-line.ts";
 import { groupToolCalls, type ToolGroups } from "./tool-groups.ts";
 import { createToolRows } from "./tool-rows.ts";
 
@@ -384,13 +389,23 @@ export default function ypiTui(pi: ExtensionAPI): void {
     tickerSync.run?.();
   });
 
-  const contextRatio = (): number | null => {
-    if (activeCtx === undefined) return null;
-    const percent = resolveContextUsage(activeCtx, optchatActive, optchatContextTokens)?.percent;
-    return percent === undefined || percent === null
-      ? null
-      : Math.max(0, Math.min(1, percent / 100));
+  const contextStatus = (): ContextStatus => {
+    const usage =
+      activeCtx === undefined
+        ? undefined
+        : resolveContextUsage(activeCtx, optchatActive, optchatContextTokens);
+    if (usage === undefined || usage.contextWindow <= 0) {
+      return { tokens: null, window: undefined, ratio: null, shown: 0 };
+    }
+    return {
+      tokens: usage.tokens,
+      window: usage.contextWindow,
+      ratio: usage.percent === null ? null : Math.max(0, Math.min(1, usage.percent / 100)),
+      shown: shownRatio,
+    };
   };
+
+  const contextRatio = (): number | null => contextStatus().ratio;
 
   const gaugeMoving = (): boolean => Math.abs((contextRatio() ?? 0) - shownRatio) > GAUGE_SETTLED;
 
@@ -511,7 +526,6 @@ export default function ypiTui(pi: ExtensionAPI): void {
         isCalmActive: () => calmActive,
         getActivitySnapshot: () => activity.snapshot(),
         getShip: () => ship,
-        getContextGauge: () => ({ ratio: contextRatio(), shown: shownRatio }),
         getProvider: () => tierRoute?.provider ?? ctx.model?.provider,
         canDetachCommand: () => tasksState.runningForeground > 0,
         getAnimationTick: () => animationTick,
@@ -652,6 +666,7 @@ export default function ypiTui(pi: ExtensionAPI): void {
           return renderStatusLine(
             theme,
             {
+              context: contextStatus(),
               profile,
               cwd: ctx.sessionManager.getCwd(),
               branch: footerData.getGitBranch(),
