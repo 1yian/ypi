@@ -67,6 +67,12 @@ export interface ResolvedOptChatConfig {
   readonly dream: ResolvedDreamConfig;
 }
 
+export function sessionProfileName(sessionId: string): string {
+  const cleaned = sessionId.toLowerCase().replaceAll(/[^a-z0-9_-]/gu, "");
+  const suffix = cleaned.length > 0 ? cleaned.slice(0, 20) : Date.now().toString(36);
+  return `s-${suffix}`;
+}
+
 export function resolveAgentDir(env: NodeJS.ProcessEnv): string {
   const configured = env["PI_CODING_AGENT_DIR"]?.trim();
   if (configured !== undefined && configured.length > 0) {

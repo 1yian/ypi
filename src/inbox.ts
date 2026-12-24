@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { z } from "zod";
 import { OPTCHAT_COMPACTING_EVENT, parseCompactingEvent } from "./activity.ts";
 import { AUTO_MEMORY_PROFILE } from "./memory-prompts.ts";
 import { resolveMemoryHome } from "./config.ts";
@@ -61,28 +62,60 @@ export function runNotifyCli(argv: readonly string[], env: NodeJS.ProcessEnv = p
   return 0;
 }
 
-type InboxHost = Pick<ExtensionAPI, "events" | "sendMessage">;
+type InboxHost = Pick<ExtensionAPI, "events" | "on" | "sendMessage">;
+
+const DeliverySchema = z.object({
+  customType: z.literal(INBOX_MESSAGE_TYPE),
+  details: z.object({ note: z.string() }),
+});
+
+function listNotes(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(NOTE_SUFFIX))
+    .map((entry) => entry.name)
+    .toSorted();
+}
+
+function readNote(path: string): string | undefined {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return undefined;
+  }
+}
 
 export function createInbox(pi: InboxHost, memoryHome: string) {
   const dir = inboxDir(memoryHome);
   let watcher: FSWatcher | undefined;
   let compacting = false;
 
+  const sent = new Set<string>();
+
   const deliver = (): void => {
-    if (watcher === undefined || compacting || !existsSync(dir)) return;
-    const notes = readdirSync(dir)
-      .filter((name) => name.endsWith(NOTE_SUFFIX))
-      .toSorted();
-    for (const name of notes) {
-      const path = resolve(dir, name);
-      const content = readFileSync(path, "utf8");
+    if (watcher === undefined || compacting) return;
+    const notes = listNotes(dir).filter((note) => !sent.has(note));
+    for (const note of notes) {
+      const content = readNote(resolve(dir, note));
+      if (content === undefined) continue;
+      sent.add(note);
       pi.sendMessage(
-        { customType: INBOX_MESSAGE_TYPE, content, display: true },
+        { customType: INBOX_MESSAGE_TYPE, content, display: true, details: { note } },
         { triggerTurn: true, deliverAs: "followUp" },
       );
-      rmSync(path);
     }
   };
+
+  pi.on("message_end", (event) => {
+    const delivery = DeliverySchema.safeParse(event.message);
+    if (delivery.success) rmSync(resolve(dir, delivery.data.details.note), { force: true });
+  });
+
+  pi.on("agent_settled", (_event, ctx) => {
+    if (ctx.hasPendingMessages()) return;
+    sent.clear();
+    deliver();
+  });
 
   pi.events.on(OPTCHAT_COMPACTING_EVENT, (data: unknown) => {
     const parsed = parseCompactingEvent(data);
@@ -94,12 +127,14 @@ export function createInbox(pi: InboxHost, memoryHome: string) {
   const stop = (): void => {
     watcher?.close();
     watcher = undefined;
+    sent.clear();
   };
 
   const start = (): void => {
     stop();
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     watcher = watch(dir, deliver);
+    watcher.on("error", stop);
     watcher.unref();
     deliver();
   };

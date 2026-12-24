@@ -17,10 +17,11 @@ const args = process.argv.slice(2);
 const id = args[args.indexOf("--session-id") + 1];
 const task = args.at(-1);
 if (task === "crash") process.exit(3);
-const dir = join(process.env.PI_CODING_AGENT_DIR, "sessions", "work");
+const dir = process.env.PI_CODING_AGENT_SESSION_DIR;
+if (process.env.YPI_OPTCHAT_PROFILE === "main") process.exit(4);
 mkdirSync(dir, { recursive: true });
 const say = (role, text) => JSON.stringify({ type: "message", message: { role, content: [{ type: "text", text }] } });
-writeFileSync(join(dir, "2026_" + id + ".jsonl"), [say("user", task), say("assistant", "early note"), say("assistant", "answer to: " + task)].join("\\n") + "\\n");
+writeFileSync(join(dir, "2026_" + id + ".jsonl"), [JSON.stringify({ type: "session", version: 3, id, timestamp: new Date().toISOString(), cwd: process.cwd() }), say("user", task), say("assistant", "early note"), say("assistant", "answer to: " + task)].join("\\n") + "\\n");
 `;
 
 const FAKE_HERDR = `#!/usr/bin/env node
@@ -36,7 +37,8 @@ if (verb === "tab create") { writeFileSync(tab, ""); reply({ root_pane: { pane_i
 if (verb === "pane list") reply({ panes: [{ pane_id: "p1", tab_id: "t1" }, { pane_id: "p2", tab_id: "t2" }] });
 if (verb === "pane layout") reply({ layout: { panes: [{ pane_id: "p2", rect: { width: 170, height: 42 } }] } });
 if (verb === "pane split") reply({ pane: { pane_id: "p3" } });
-if (verb === "pane run") spawn("sh", ["-c", args[3]], { stdio: "ignore", detached: true }).unref();
+if (verb === "pane get") process.exit(process.env.FAKE_PANE_GONE ? 1 : 0);
+if (verb === "pane run" && !process.env.FAKE_PANE_GONE) spawn("sh", ["-c", args[3]], { stdio: "ignore", detached: true }).unref();
 `;
 
 function setUp() {
@@ -50,6 +52,8 @@ function setUp() {
     PATH: `${bin}${delimiter}${process.env["PATH"] ?? ""}`,
     YPI_PI_BIN: join(bin, "pi"),
     PI_CODING_AGENT_DIR: join(dir, "agent"),
+    PI_CODING_AGENT_SESSION_DIR: join(dir, "kept sessions"),
+    YPI_OPTCHAT_PROFILE: "main",
     FAKE_HERDR_DIR: dir,
     HERDR_ENV: "",
     HERDR_WORKSPACE_ID: "w1",
@@ -78,6 +82,9 @@ void test("ypi spawn returns the worker's final answer and reports a crash", () 
     assert.equal(done.status, 0, done.stderr);
     assert.equal(done.stdout.trim(), 'answer to: it\'s a "quoted" $HOME task');
 
+    const list = run(["spawn", "--name", "scout"], {}, "- first item\n- second item\n");
+    assert.equal(list.stdout.trim(), "answer to: - first item\n- second item", list.stderr);
+
     const crashed = run(["spawn", "--name", "scout", "crash"]);
     assert.equal(crashed.status, 3);
     assert.match(crashed.stderr, /scout stopped early/u);
@@ -103,9 +110,13 @@ void test("inside Herdr, workers share one crew tab, split its panes, and still 
     const crashed = run(["spawn", "--name", "three", "crash"], { HERDR_ENV: "1" });
     assert.equal(crashed.status, 3);
 
+    const closed = run(["spawn", "--name", "four", "x"], { HERDR_ENV: "1", FAKE_PANE_GONE: "1" });
+    assert.equal(closed.status, 1, "a pane that vanishes ends the wait");
+    assert.match(closed.stderr, /four stopped early/u);
+
     const calls = readFileSync(join(dir, "calls"), "utf8").trim().split("\n");
     assert.equal(calls.filter((call) => call === "tab create").length, 1);
-    assert.equal(calls.filter((call) => call === "pane split").length, 2);
+    assert.equal(calls.filter((call) => call === "pane split").length, 3);
   } finally {
     cleanUp();
   }
@@ -118,16 +129,29 @@ void test("ypi notify reaches an open chat at once, and waits for a closed one",
   try {
     assert.equal(run(["notify", "--from", "morning check", "Rent is due."], env).status, 0);
 
-    const received: { text: string; wakes: boolean }[] = [];
+    const received: string[] = [];
     const arrivals = new EventTarget();
+    const handlers = new Map<string, (...args: never[]) => unknown>();
+    const emit = (name: string, event: unknown): void => {
+      const handler = handlers.get(name);
+      if (handler !== undefined) {
+        Reflect.apply(handler, undefined, [event, { hasPendingMessages: () => false }]);
+      }
+    };
+    let isStreaming = false;
     const inbox = createInbox(
       {
         events: createEventBus(),
+        on: (name: string, handler: (...args: never[]) => unknown) => {
+          handlers.set(name, handler);
+          return () => {
+            handlers.delete(name);
+          };
+        },
         sendMessage: (message, options) => {
-          received.push({
-            text: JSON.stringify(message.content),
-            wakes: options?.triggerTurn === true,
-          });
+          assert.equal(options?.triggerTurn, true, "a note wakes the chat");
+          received.push(JSON.stringify(message.content));
+          if (!isStreaming) emit("message_end", { message });
           arrivals.dispatchEvent(new Event("arrived"));
         },
       },
@@ -135,22 +159,29 @@ void test("ypi notify reaches an open chat at once, and waits for a closed one",
     );
     assert.equal(received.length, 0, "nothing arrives while the chat is closed");
 
+    const waiting = join(home, "profiles", "main", "inbox");
+    mkdirSync(join(waiting, "stray.md"));
     inbox.start();
     assert.equal(received.length, 1);
     assert.match(
-      received[0]?.text ?? "",
+      received[0] ?? "",
       /Automated message from morning check, not from the user.*Rent is due\./u,
     );
-    assert.equal(received[0]?.wakes, true);
 
+    isStreaming = true;
     const next = once(arrivals, "arrived");
     assert.equal(run(["notify"], env, "Second note.\n").status, 0);
     await next;
-    assert.match(received[1]?.text ?? "", /Second note\./u);
+    assert.equal(received.length, 2);
+    assert.equal(readdirSync(waiting).length, 2, "a queued note is kept until the chat has it");
+
+    isStreaming = false;
+    emit("agent_settled", {});
+    assert.equal(received.length, 3, "a note dropped from the queue is sent again");
+    assert.match(received[2] ?? "", /Second note\./u);
     inbox.stop();
 
-    assert.equal(received.length, 2, "each note arrives once");
-    assert.deepEqual(readdirSync(join(home, "profiles", "main", "inbox")), []);
+    assert.deepEqual(readdirSync(waiting), ["stray.md"], "delivered notes are gone");
     assert.equal(run(["notify"], env, "  \n").status, 2, "an empty note is refused");
   } finally {
     cleanUp();
