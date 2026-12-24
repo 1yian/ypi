@@ -1,4 +1,5 @@
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
+import { resolve } from "node:path";
 import { Markdown, matchesKey, visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { autoMemoryProfileDir } from "./auto-memory.ts";
 import { loadOptChatConfig } from "./config.ts";
@@ -9,7 +10,8 @@ import {
   readDreamRuns,
   type DreamRunRecord,
 } from "./dream-store.ts";
-import { SplitView, type HubTab, type ListRow } from "./hub-view.ts";
+import { loadNotes, type MemoryNote } from "./hub-memory.ts";
+import { lineOf, SplitView, type HubTab, type Line, type ListRow } from "./hub-view.ts";
 import {
   clock,
   pad,
@@ -26,6 +28,7 @@ const REFRESH_MS = 1000;
 
 export interface DreamsTabOptions {
   readonly startDream: () => void;
+  readonly openMemory: (path: string) => void;
 }
 
 interface DreamChange {
@@ -98,12 +101,37 @@ export function createDreamsTab(options: DreamsTabOptions): HubTab {
   const profileDir = autoMemoryProfileDir();
   const schedule = loadOptChatConfig()?.dream;
   let runs = readDreamRuns(profileDir);
+  let notes = loadNotes(profileDir);
+  let picked = 0;
   let readAt = Date.now();
 
   const refresh = (): void => {
     if (Date.now() - readAt < REFRESH_MS) return;
     readAt = Date.now();
     runs = readDreamRuns(profileDir);
+    notes = loadNotes(profileDir);
+  };
+
+  const noteFor = ({ file }: DreamChange): MemoryNote | undefined =>
+    notes.find((note) => note.path === resolve(profileDir, file));
+
+  const openable = (): readonly MemoryNote[] => {
+    const run = runs[view.index];
+    if (run === undefined) return [];
+    return changesOf(run)
+      .map((change) => noteFor(change))
+      .filter((note) => note !== undefined);
+  };
+
+  const selectRun = (index: number): void => {
+    view.select(index, runs.length);
+    picked = 0;
+  };
+
+  const moveInDetail = (step: number): void => {
+    const next = picked + step;
+    if (view.scroll > 0 || next >= openable().length) view.scrollBy(step);
+    else picked = Math.max(0, next);
   };
 
   const nextDream = (): string => {
@@ -112,7 +140,22 @@ export function createDreamsTab(options: DreamsTabOptions): HubTab {
     return new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   };
 
-  const detail = (theme: Theme, width: number): readonly string[] => {
+  const changeRow = (theme: Theme, change: DreamChange, width: number): string | Line => {
+    const note = noteFor(change);
+    const mark = paintMark(theme, change.mark, change.mark);
+    const file = change.file.replace(/^memory\//u, "");
+    if (note === undefined) return `${mark} ${theme.fg("dim", file)}`;
+    const active = view.focus === "detail" && openable()[picked]?.path === note.path;
+    const row = pad(`${mark} ${theme.fg("text", note.name)}  ${theme.fg("accent", "›")}`, width);
+    return lineOf({
+      text: active ? theme.bg("selectedBg", theme.bold(row)) : row,
+      run: () => {
+        options.openMemory(note.path);
+      },
+    });
+  };
+
+  const detail = (theme: Theme, width: number): readonly (string | Line)[] => {
     const run = runs[view.index];
     if (run === undefined) return nightSky(theme, width, `next ${nextDream()}`);
     const at = new Date(run.startedAt).toLocaleString([], {
@@ -133,9 +176,7 @@ export function createDreamsTab(options: DreamsTabOptions): HubTab {
     ].filter((fact) => fact !== undefined);
     const markdown = (text: string): readonly string[] =>
       new Markdown(text, 0, 0, getMarkdownTheme()).render(width);
-    const changes = changesOf(run).map(
-      ({ mark, file }) => `${paintMark(theme, mark, mark)} ${theme.fg("text", file)}`,
-    );
+    const changes = changesOf(run).map((change) => changeRow(theme, change, width));
     return [
       `${runGlyph(theme, run)} ${theme.bold(theme.fg("text", at))}`,
       theme.fg("dim", facts.join("  ")),
@@ -180,12 +221,20 @@ export function createDreamsTab(options: DreamsTabOptions): HubTab {
       ];
       return view.render(theme, { rows, detail: detail(theme, detailWidth) }, width, height);
     },
-    keys: () => (view.focus === "detail" ? "↑↓ scroll  ← back" : "⏎ read  r dream now  esc"),
+    keys: () => {
+      if (view.focus === "list") return "⏎ read  r dream now  esc";
+      return openable().length > 0 ? "↑↓ choose  ⏎ open memory  ← back" : "↑↓ scroll  ← back";
+    },
     handleInput(data) {
       const step = matchesKey(data, "up") ? -1 : matchesKey(data, "down") ? 1 : 0;
       if (step !== 0) {
-        if (view.focus === "detail") view.scrollBy(step);
-        else view.select(view.index + step, runs.length);
+        if (view.focus === "detail") moveInDetail(step);
+        else selectRun(view.index + step);
+        return true;
+      }
+      const target = view.focus === "detail" ? openable()[picked] : undefined;
+      if (target !== undefined && matchesKey(data, "return")) {
+        options.openMemory(target.path);
         return true;
       }
       if (matchesKey(data, "return") || matchesKey(data, "right")) {
@@ -204,9 +253,17 @@ export function createDreamsTab(options: DreamsTabOptions): HubTab {
     },
     handleMouse(event: TuiMouseEvent) {
       if (view.handleWheel(event, runs.length)) return true;
-      const hit = event.type === "click" ? view.hit(event) : undefined;
-      if (hit !== undefined) view.select(hit, runs.length);
-      return hit !== undefined;
+      if (event.type !== "click") return false;
+      const run = view.actionAt(event);
+      if (run !== undefined) {
+        run();
+        return true;
+      }
+      const hit = view.hit(event);
+      if (hit === undefined) return false;
+      selectRun(hit);
+      view.focus = "list";
+      return true;
     },
   };
 }

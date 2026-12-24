@@ -40,6 +40,7 @@ export function groupToolCalls(
     if (message.role !== "assistant") return;
     for (const block of message.content) {
       if (block.type === "text" && block.text.trim().length > 0) open = undefined;
+      else if (block.type === "thinking" && block.thinking.trim().length > 0) open = undefined;
       else if (block.type === "toolCall") addCall(block.id);
     }
   };

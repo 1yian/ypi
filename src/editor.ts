@@ -8,16 +8,15 @@ import {
 } from "@earendil-works/pi-tui";
 import type { ActivitySnapshot } from "./activity.ts";
 import { phaseRailToken, renderActivityBorder } from "./activity-renderer.ts";
-import { SHIP_MIN_WIDTH, SHIP_SKY_ROWS, type Ship } from "./ship.ts";
-import { clock, fit, pad, thinkingToken, type ForegroundToken, type Theme } from "./visuals.ts";
+import { SHIP_MIN_WIDTH, type Ship } from "./ship.ts";
+import { fit, pad, thinkingToken, type ForegroundToken, type Theme } from "./visuals.ts";
 
 const FRAME_MIN_WIDTH = 12;
 
 export interface YpiEditorCallbacks {
   readonly getTheme: () => Theme;
   readonly getThinkingLevel: () => string;
-  readonly isCalmActive: () => boolean;
-  readonly getShip: () => Ship;
+  readonly getShip: () => Ship | undefined;
   readonly getActivitySnapshot: () => ActivitySnapshot;
   readonly getProvider: () => string | undefined;
   readonly getAnimationTick: () => number;
@@ -37,7 +36,7 @@ export class YpiEditor extends CustomEditor {
   private readonly callbacks: YpiEditorCallbacks;
   private readonly kb: KeybindingsManager;
   private bottomBorder = "";
-  private hiddenAbove = 0;
+  private shipRows = 0;
   private bleed = 0;
 
   public constructor(
@@ -136,20 +135,7 @@ export class YpiEditor extends CustomEditor {
     return active ?? thinkingToken(this.callbacks.getThinkingLevel());
   }
 
-  private showsShip(width: number): boolean {
-    return this.callbacks.isCalmActive() && width >= SHIP_MIN_WIDTH;
-  }
-
-  private shipRows(width: number, hiddenLineCount: number): string[] {
-    const theme = this.callbacks.getTheme();
-    const { phase, startedAt } = this.callbacks.getActivitySnapshot();
-    const elapsed = phase === "idle" || startedAt === 0 ? "" : clock(Date.now() - startedAt);
-    const note = hiddenLineCount > 0 ? `↑${hiddenLineCount}` : elapsed;
-    return this.callbacks.getShip().render(theme, width, theme.fg("dim", note));
-  }
-
   public override renderTopBorder(width: number, hiddenLineCount: number): string {
-    this.hiddenAbove = hiddenLineCount;
     if (width <= 0) return "";
     return renderActivityBorder({
       width: width + this.bleed,
@@ -185,6 +171,7 @@ export class YpiEditor extends CustomEditor {
 
   public override render(width: number): string[] {
     this.bleed = width < FRAME_MIN_WIDTH ? 0 : 2;
+    this.shipRows = 0;
     if (this.bleed === 0) return super.render(width);
     const inner = width - 6;
     const lines = super.render(inner);
@@ -193,28 +180,26 @@ export class YpiEditor extends CustomEditor {
 
     const theme = this.callbacks.getTheme();
     const edge = (text: string): string => theme.fg(this.frameToken(), text);
-    const calmFrame = this.showsShip(width);
-    const top = calmFrame
-      ? this.shipRows(width - 2, this.hiddenAbove).map((row) => ` ${row} `)
-      : [` ${edge("╭")}${lines[0] ?? ""}${edge("╮")} `];
-    const side = calmFrame ? (text: string) => theme.fg("border", text) : edge;
+    const ship = width >= SHIP_MIN_WIDTH ? this.callbacks.getShip() : undefined;
+    const sea = ship?.render(theme, width - 2).map((row) => ` ${row} `) ?? [];
+    this.shipRows = sea.length;
+    const top = ` ${edge("╭")}${lines[0] ?? ""}${edge("╮")} `;
     const body = lines
       .slice(1, bodyEnd)
-      .map((line) => ` ${side("│")} ${pad(line, inner)} ${side("│")} `);
+      .map((line) => ` ${edge("│")} ${pad(line, inner)} ${edge("│")} `);
     const menu = lines.slice(bodyEnd + 1).map((line) => `   ${fit(line, inner)}`);
-    return [...top, ...body, ` ${side("╰")}${this.bottomBorder}${side("╯")} `, ...menu];
+    return [...sea, top, ...body, ` ${edge("╰")}${this.bottomBorder}${edge("╯")} `, ...menu];
   }
 
   public override handleMouse(
     event: Parameters<CustomEditor["handleMouse"]>[0],
   ): ReturnType<CustomEditor["handleMouse"]> {
     if (event.width < FRAME_MIN_WIDTH) return super.handleMouse(event);
-    const skyRows = this.showsShip(event.width) ? SHIP_SKY_ROWS : 0;
-    if (event.y < skyRows) return undefined;
+    if (event.y < this.shipRows) return undefined;
     return super.handleMouse({
       ...event,
       x: Math.max(0, event.x - 3),
-      y: event.y - skyRows,
+      y: event.y - this.shipRows,
       width: event.width - 6,
     });
   }

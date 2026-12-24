@@ -60,6 +60,10 @@ class Hub implements Component {
     this.timer.unref();
   }
 
+  public show(id: TabId): void {
+    this.active = TAB_IDS.indexOf(id);
+  }
+
   public dispose(): void {
     clearInterval(this.timer);
   }
@@ -178,19 +182,27 @@ export default function ypiHub(pi: ExtensionAPI): void {
     ctx: ExtensionCommandContext,
     tab: TabId,
     onTiersSaved: () => void,
+    editedPath: string | undefined,
   ): Promise<HubExit> =>
     ctx.ui.custom<HubExit>(
       (tui, theme, _keys, done) => {
         const edit = (id: TabId) => (path: string) => {
           done({ kind: "edit", tab: id, path });
         };
+        const hub: { current?: Hub } = {};
+        const memory = createMemoryTab({ editFile: edit("memory") });
+        if (editedPath !== undefined) memory.reveal(editedPath);
         const tabs = [
           createDreamsTab({
             startDream: () => {
               startDream(ctx);
             },
+            openMemory: (path) => {
+              memory.reveal(path);
+              hub.current?.show("memory");
+            },
           }),
-          createMemoryTab({ editFile: edit("memory") }),
+          memory,
           createTiersTab({
             models: () => ctx.modelRegistry.getAvailable(),
             currentTier: () => (ctx.model?.provider === "tier" ? ctx.model.id : undefined),
@@ -202,9 +214,10 @@ export default function ypiHub(pi: ExtensionAPI): void {
             onSaved: onTiersSaved,
           }),
         ];
-        return new Hub(tabs, TAB_IDS.indexOf(tab), tui, theme, () => {
+        hub.current = new Hub(tabs, TAB_IDS.indexOf(tab), tui, theme, () => {
           done({ kind: "close" });
         });
+        return hub.current;
       },
       {
         overlay: true,
@@ -217,7 +230,7 @@ export default function ypiHub(pi: ExtensionAPI): void {
     const markTiersChanged = (): void => {
       tiersChanged = true;
     };
-    let exit = await showHub(ctx, initial, markTiersChanged);
+    let exit = await showHub(ctx, initial, markTiersChanged, undefined);
     while (exit.kind === "edit") {
       try {
         const saved = await editFile(ctx, exit.path);
@@ -225,7 +238,7 @@ export default function ypiHub(pi: ExtensionAPI): void {
       } catch (error) {
         ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
       }
-      exit = await showHub(ctx, exit.tab, markTiersChanged);
+      exit = await showHub(ctx, exit.tab, markTiersChanged, exit.path);
     }
     if (tiersChanged) await applyTiers(ctx);
   };

@@ -284,6 +284,8 @@ interface TierEntryData {
   readonly text?: string;
 }
 
+const THINKING_LABEL = "▸ thinking";
+
 export default function ypiTui(pi: ExtensionAPI): void {
   let speed:
     | { readonly start: number; chars: number; sampledAt: number; sampledChars: number }
@@ -371,7 +373,11 @@ export default function ypiTui(pi: ExtensionAPI): void {
     isExporting: () => exportWindow || stockExportRendering,
     groups: toolGroups,
   });
+  const labelThinking = (): void => {
+    activeCtx?.ui.setHiddenThinkingLabel(isHidingTools() ? "" : THINKING_LABEL);
+  };
   const repaintToolRows = (): void => {
+    labelThinking();
     toolRows.repaint();
     requestAllRender();
   };
@@ -523,9 +529,8 @@ export default function ypiTui(pi: ExtensionAPI): void {
       return new YpiEditor(tui, editorTheme, keybindings, {
         getTheme: () => ctx.ui.theme,
         getThinkingLevel: () => pi.getThinkingLevel(),
-        isCalmActive: () => calmActive,
         getActivitySnapshot: () => activity.snapshot(),
-        getShip: () => ship,
+        getShip: () => (calmActive && (working() || ship.moving()) ? ship : undefined),
         getProvider: () => tierRoute?.provider ?? ctx.model?.provider,
         canDetachCommand: () => tasksState.runningForeground > 0,
         getAnimationTick: () => animationTick,
@@ -710,7 +715,7 @@ export default function ypiTui(pi: ExtensionAPI): void {
     if (ctx.mode !== "tui" || !ctx.hasUI) return;
     ctx.ui.setWorkingVisible(false);
     ctx.ui.setToolsExpanded(false);
-    ctx.ui.setHiddenThinkingLabel("");
+    labelThinking();
     ctx.ui.setHeader(() => ({ render: () => [], invalidate: () => undefined }));
     unsubscribeTerminalInput = ctx.ui.onTerminalInput((data) =>
       matchesKey(data, "ctrl+o") ? { consume: true } : undefined,

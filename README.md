@@ -8,10 +8,10 @@ A user-agnostic, provider-agnostic [Pi](https://pi.dev) harness bundle packaging
 - **OptChat (`src/optchat.ts`)** - fold-mode session memory (`pi-optchat` 0.9.0 with fold-mode compaction and router-aware prompt cache marks) with a configurable compactor model or tier.
 - **`ypi` + `ypi-light` themes (`themes/`)** - obsidian-ink dark palette with electric mint, soft violet, sky blue, amber, and coral accents designed to look sharp both in `herdr` and default terminals, plus a matching light theme for automatic light/dark switching.
 - **TUI (`src/tui.ts`)** - framed composer whose top edge says what the agent is doing (`thinking`, `writing`, `running`, `remembering`, `waiting on <provider>`); finished tool calls collapse into one clickable line per batch while running and failed calls stay visible; a one-line status bar with profile or folder, a labelled context bar (percent and tokens used of the model's window), `tok/s`, cache hit rate (CHR), cost, tier, model, and effort. Problems, side branches, and background jobs only appear when there is something to say.
-- **Menus (`src/hub.ts`)** - `/dream`, `/memory`, and `/tiers` (or `/ypi`) open one overlay: what each night's dream changed and whether it worked, a searchable memory browser and editor, and a full tier editor for descriptions, chains, effort, order, `auto`, and per-folder rules, usable entirely by mouse or by keyboard.
+- **Menus (`src/hub.ts`)** - `/dream`, `/memory`, and `/tiers` (or `/ypi`) open one overlay: what each night's dream changed and whether it worked, with every memory it touched one click from reading and editing, a searchable memory browser and editor, and a full tier editor for descriptions, chains, effort, order, `auto`, and per-folder rules, usable entirely by mouse or by keyboard.
 - **Generation timeout (`src/generation-timeout.ts`)** - lets a model stay silent for up to 30 minutes mid-response (for example while Gemini writes one large tool call, which it does not stream) instead of Pi cutting the stream after its default 5 minute idle timeout and retrying the same request forever. An explicit `httpIdleTimeoutMs` in Pi settings always wins.
 - **Async Bash (`src/async-bash.ts`)** - extends Pi's `bash` tool with automatic backgrounding on foreground timeout (default 30s, max 600s) or new user input, explicit `run_in_background`, `ctrl+b` foreground backgrounding, recurring `remind_after` reminders (default 30m, max 24h, or `null` to disable), event-driven completion/failure notifications, the `task` management tool, and a below-editor strip of running jobs (`↓` or click to open) with live `/tasks` output.
-- **Calm Mode (`src/calm.ts`)** - `/calm` hides tool calls and puts a small sailboat on the water above the composer (sails, sun, and moon need a Nerd Font).
+- **Calm Mode (`src/calm.ts`)** - `/calm` hides tool calls and thinking, and sails a small boat above the composer while the agent works (sails, sun, and moon need a Nerd Font).
 
 No hardcoded user paths, no hardcoded providers, no orchestrator coupling. Bring your own providers, tiers, and model credentials.
 
@@ -89,8 +89,8 @@ Set `"foldTokens"` to fold earlier than the model limit. Set `"enabled": false` 
 Run `/calm` inside Pi to toggle zen focus mode (persisted to `~/.pi/agent/ypi-calm`, overridable via `YPI_CALM_FILE`):
 
 - Hides all tool execution rows, including expanded ones, while keeping everything in LLM context and `/export`.
-- Replaces the composer's top edge with a ship that sails while the agent works and stays at anchor when it is idle. The sky follows your local time.
-- `/calm` again brings every tool row back.
+- A small sailboat sails above the composer while the agent works and leaves when it is idle. The sky follows your local time.
+- `/calm` again brings every tool row back, along with a `▸ thinking` line per thought that opens on click.
 
 ## Composer shortcuts & worker mode
 

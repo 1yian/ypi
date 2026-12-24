@@ -6,7 +6,15 @@ import {
   wrapTextWithAnsi,
   type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
-import { lineOf, SplitView, type HubTab, type Line, type ListRow, type Part } from "./hub-view.ts";
+import {
+  button,
+  lineOf,
+  SplitView,
+  type HubTab,
+  type Line,
+  type ListRow,
+  type Part,
+} from "./hub-view.ts";
 import {
   chainFor,
   EFFORTS,
@@ -84,11 +92,6 @@ function modelChoices(doc: TiersDoc, models: readonly AvailableModel[]): readonl
     .map((model) => `${groups.get(model.provider) ?? model.provider}/${model.id}`);
   return [...new Set(names)].toSorted();
 }
-
-const button = (theme: Theme, text: string, run: () => void): Part => ({
-  text: theme.bg("selectedBg", theme.fg("accent", ` ${text} `)),
-  run,
-});
 
 const icon = (theme: Theme, glyph: string, enabled: boolean, run: () => void): Part => ({
   text: theme.fg(enabled ? "accent" : "borderMuted", ` ${glyph} `),

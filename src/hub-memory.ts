@@ -4,7 +4,7 @@ import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { fuzzyFilter, Markdown, matchesKey, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { autoMemoryProfileDir, memoryDirPath, memoryIndexPath } from "./auto-memory.ts";
 import { writePrivateFileAtomic } from "./dream-store.ts";
-import { SplitView, type HubTab, type ListRow } from "./hub-view.ts";
+import { button, lineOf, SplitView, type HubTab, type Line, type ListRow } from "./hub-view.ts";
 import { MEMORY_INDEX_NAME } from "./memory-prompts.ts";
 import { shortDuration, spread, type ForegroundToken, type Theme } from "./visuals.ts";
 
@@ -20,7 +20,7 @@ const KIND_COLOR: Readonly<Record<MemoryKind, ForegroundToken>> = {
   note: "muted",
 };
 
-interface MemoryNote {
+export interface MemoryNote {
   readonly path: string;
   readonly name: string;
   readonly kind: MemoryKind;
@@ -31,6 +31,10 @@ interface MemoryNote {
 
 export interface MemoryTabOptions {
   readonly editFile: (path: string) => void;
+}
+
+export interface MemoryTab extends HubTab {
+  readonly reveal: (path: string) => void;
 }
 
 function frontmatterValue(header: string, key: string): string | undefined {
@@ -53,16 +57,19 @@ function readNote(path: string, kind?: MemoryKind): MemoryNote {
   };
 }
 
-function loadNotes(profileDir: string): readonly MemoryNote[] {
+export function loadNotes(profileDir: string): readonly MemoryNote[] {
   const rulesPath = resolve(profileDir, "AGENTS.md");
   const rules = existsSync(rulesPath) ? [{ ...readNote(rulesPath, "rules"), name: "Rules" }] : [];
   const dir = memoryDirPath(profileDir);
   if (!existsSync(dir)) return rules;
+  const indexPath = memoryIndexPath(profileDir);
+  const index = existsSync(indexPath) ? [{ ...readNote(indexPath, "rules"), name: "Index" }] : [];
   const notes = readdirSync(dir, { recursive: true, encoding: "utf8" })
     .filter((name) => name.endsWith(".md") && name !== MEMORY_INDEX_NAME)
     .map((name) => readNote(resolve(dir, name)));
   return [
     ...rules,
+    ...index,
     ...notes.toSorted(
       (a, b) =>
         KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind) || a.name.localeCompare(b.name),
@@ -80,7 +87,7 @@ function forgetNote(profileDir: string, note: MemoryNote): void {
   if (kept.length !== lines.length) writePrivateFileAtomic(indexPath, kept.join("\n"));
 }
 
-export function createMemoryTab(options: MemoryTabOptions): HubTab {
+export function createMemoryTab(options: MemoryTabOptions): MemoryTab {
   const view = new SplitView();
   const profileDir = autoMemoryProfileDir();
   let notes = loadNotes(profileDir);
@@ -93,7 +100,38 @@ export function createMemoryTab(options: MemoryTabOptions): HubTab {
       ? notes
       : fuzzyFilter([...notes], query, (note) => `${note.name} ${note.kind} ${note.description}`);
 
-  const detail = (theme: Theme, note: MemoryNote | undefined, width: number): readonly string[] => {
+  const forget = (note: MemoryNote): void => {
+    if (forgetting !== note.path) {
+      forgetting = note.path;
+      return;
+    }
+    forgetNote(profileDir, note);
+    forgetting = undefined;
+    notes = loadNotes(profileDir);
+    view.select(view.index, visible().length);
+  };
+
+  const noteButtons = (theme: Theme, note: MemoryNote): Line => {
+    const forgetButton = button(theme, "forget", () => {
+      forget(note);
+    });
+    if (forgetting === note.path) {
+      const keep = button(theme, "keep", () => {
+        forgetting = undefined;
+      });
+      return lineOf(theme.fg("warning", "forget this? "), keep, " ", forgetButton);
+    }
+    const edit = button(theme, "edit", () => {
+      options.editFile(note.path);
+    });
+    return note.kind === "rules" ? lineOf(edit) : lineOf(edit, " ", forgetButton);
+  };
+
+  const detail = (
+    theme: Theme,
+    note: MemoryNote | undefined,
+    width: number,
+  ): readonly (string | Line)[] => {
     if (note === undefined) return [theme.fg("dim", query.length > 0 ? "no match" : "empty")];
     const render = (text: string): readonly string[] =>
       new Markdown(text, 0, 0, getMarkdownTheme()).render(width);
@@ -103,6 +141,8 @@ export function createMemoryTab(options: MemoryTabOptions): HubTab {
       ...(note.description.length > 0
         ? render(note.description).map((line) => theme.fg("muted", line))
         : []),
+      "",
+      noteButtons(theme, note),
       "",
       ...render(note.body),
     ];
@@ -131,14 +171,7 @@ export function createMemoryTab(options: MemoryTabOptions): HubTab {
       return true;
     }
     if (!matchesKey(data, "d") || note.kind === "rules") return false;
-    if (forgetting !== note.path) {
-      forgetting = note.path;
-      return true;
-    }
-    forgetNote(profileDir, note);
-    forgetting = undefined;
-    notes = loadNotes(profileDir);
-    view.select(view.index, visible().length);
+    forget(note);
     return true;
   };
 
@@ -167,6 +200,16 @@ export function createMemoryTab(options: MemoryTabOptions): HubTab {
   return {
     id: "memory",
     label: "◈ memory",
+    reveal(path) {
+      notes = loadNotes(profileDir);
+      query = "";
+      searching = false;
+      const index = notes.findIndex((note) => note.path === path);
+      if (index === -1) return;
+      view.select(index, notes.length);
+      view.scroll = 0;
+      view.focus = "detail";
+    },
     render(theme, width, height) {
       const { list, detail: detailWidth } = SplitView.widths(width);
       const shown = visible();
@@ -218,9 +261,19 @@ export function createMemoryTab(options: MemoryTabOptions): HubTab {
     handleMouse(event: TuiMouseEvent) {
       const count = visible().length;
       if (view.handleWheel(event, count)) return true;
-      const hit = event.type === "click" ? view.hit(event) : undefined;
-      if (hit !== undefined) view.select(hit, count);
-      return hit !== undefined;
+      if (event.type !== "click") return false;
+      const run = view.actionAt(event);
+      if (run !== undefined) {
+        run();
+        return true;
+      }
+      const hit = view.hit(event);
+      if (hit === undefined) return false;
+      forgetting = undefined;
+      searching = false;
+      view.select(hit, count);
+      view.focus = "list";
+      return true;
     },
   };
 }

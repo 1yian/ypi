@@ -35,6 +35,8 @@ import { createActivityTracker, OPTCHAT_COMPACTING_EVENT } from "../src/activity
 import { renderActivityBorder } from "../src/activity-renderer.ts";
 import { loadCalmPreference, saveCalmPreference } from "../src/calm-state.ts";
 import { loadOptChatConfig } from "../src/config.ts";
+import { createDreamsTab } from "../src/hub-dreams.ts";
+import { createMemoryTab } from "../src/hub-memory.ts";
 import { createTiersTab } from "../src/hub-tiers.ts";
 import { buildPiLaunchPlan } from "../src/launch.ts";
 import { loadTiers } from "../src/tiers-doc.ts";
@@ -735,16 +737,9 @@ void test("Pi isolated extension loading hides all tool calls in calm mode, sail
     editorHolder.current = editorRaw;
 
     const idleCalmLines = editorRaw.render(90).map((line) => stripTerminalSequences(line));
-    const bodyIdle = idleCalmLines[3] ?? "";
-    const bottomIdle = idleCalmLines.at(-1) ?? "";
-    assert.deepEqual(
-      idleCalmLines.slice(0, 3).map((line) => line.slice(3, 10)),
-      ["   \u{E0BA}   ", "  \u{E0BA}█\u{E0B8}  ", "\u{E0BE}█████\u{E0BC}"],
-      "calm mode anchors a whole sailboat above the composer",
-    );
-    assert.ok(bodyIdle.includes("│"));
-    assert.ok(!bodyIdle.includes("┃"), "editor rail must match thin ╭/╰ corners with │");
-    assert.ok(bottomIdle.includes("╰"));
+    assert.match(idleCalmLines[0] ?? "", /^ ╭─+╮ $/u, "an idle calm composer is a plain whole box");
+    assert.match(idleCalmLines[1] ?? "", /^ │.*│ $/u);
+    assert.match(idleCalmLines.at(-1) ?? "", /^ ╰─+╯ $/u);
 
     sessionManager.appendMessage({
       role: "user",
@@ -784,9 +779,13 @@ void test("Pi isolated extension loading hides all tool calls in calm mode, sail
 
     isIdleState = false;
     await runner.emit({ type: "agent_start" });
-    const calmThinking = stripTerminalSequences(editorRaw.render(90).slice(0, 2).join("\n"));
-    assert.ok(calmThinking.includes("\u{E0BA}█\u{E0B8}"));
-    assert.match(calmThinking, /0:0\d/u);
+    const sailing = editorRaw.render(90).map((line) => stripTerminalSequences(line));
+    assert.deepEqual(
+      sailing.slice(0, 3).map((line) => line.slice(3, 10).trimEnd()),
+      ["   \u{1FB3F}", "  \u{E0BA}█\u{E0B8}", "\u{E0BE}█████\u{E0BC}"],
+      "the boat sails above the composer while the agent works",
+    );
+    assert.match(sailing[3] ?? "", /^ ╭.*thinking.*0:0\d ─╮ $/u, "the box keeps its top edge");
 
     queuedSteerText = "stop and do this instead";
     const queuedBottom = stripTerminalSequences(editorRaw.render(90).at(-1) ?? "");
@@ -885,7 +884,7 @@ void test("Pi isolated extension loading hides all tool calls in calm mode, sail
 
     await calmCommand.handler("off", runner.createCommandContext());
     assert.deepEqual(captured.notifications, [], "/calm off also stays quiet");
-    assert.equal(captured.hiddenThinkingLabel, "", "the border already says thinking");
+    assert.equal(captured.hiddenThinkingLabel, "▸ thinking", "thinking is there to click open");
     const restoredToolLines = toolRow.render(80).map((line) => stripTerminalSequences(line));
     assert.ok(restoredToolLines.length > 0, "tool row must reappear when calm mode turns off");
     assert.equal(
@@ -1839,6 +1838,66 @@ void test("tier menu creates, describes, and edits a tier by clicking what is on
   } finally {
     if (previous === undefined) delete process.env["PI_TIERS_CONFIG"];
     else process.env["PI_TIERS_CONFIG"] = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+void test("a memory listed in a dream opens on click and offers editing", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ypi-dreams-"));
+  const profile = join(dir, "profiles", "main");
+  const note = join(profile, "memory", "style.md");
+  const previous = process.env["OPTCHAT_HOME"];
+  process.env["OPTCHAT_HOME"] = dir;
+  mkdirSync(join(profile, "memory"), { recursive: true });
+  mkdirSync(join(profile, "dream", "runs"), { recursive: true });
+  writeFileSync(note, "---\nname: Writing style\ntype: user\n---\n\nLead with the answer.\n");
+  writeFileSync(
+    join(profile, "dream", "runs", "2026-01-02T09-00-00.000Z-aa.json"),
+    JSON.stringify({
+      runId: "aa",
+      profile: "main",
+      startedAt: "2026-01-02T09:00:00.000Z",
+      finishedAt: "2026-01-02T09:01:00.000Z",
+      durationMs: 60_000,
+      status: "ok",
+      merge: {
+        added: ["memory/style.md"],
+        updated: [],
+        deleted: ["memory/gone.md"],
+        merged: [],
+        deferred: [],
+        agentsMdStatus: "unchanged",
+      },
+    }),
+  );
+  try {
+    const theme = buildThemeFromJson(join(ROOT, "themes", "ypi.json"));
+    initTheme("dark");
+    const edited: string[] = [];
+    const memory = createMemoryTab({
+      editFile: (path) => {
+        edited.push(path);
+      },
+    });
+    const dreams = createDreamsTab({ startDream: noop, openMemory: memory.reveal });
+    const click = (tab: typeof dreams, label: string): void => {
+      const lines = tab.render(theme, 120, 24).map((line) => stripTerminalSequences(line));
+      const y = lines.findIndex((line) => line.includes(label));
+      assert.notEqual(y, -1, `${label} is not on screen:\n${lines.join("\n")}`);
+      const x = visibleWidth((lines[y] ?? "").split(label)[0] ?? "");
+      const at = { x, y, screenX: x, screenY: y, width: 120, height: 24 };
+      const keys = { shift: false, alt: false, ctrl: false };
+      tab.handleMouse({ type: "click", button: "left", ...at, ...keys });
+    };
+    click(dreams, "gone.md");
+    click(dreams, "Writing style");
+    const shown = stripTerminalSequences(memory.render(theme, 120, 24).join("\n"));
+    assert.ok(shown.includes("Lead with the answer."));
+    click(memory, "edit");
+    assert.deepEqual(edited, [note]);
+  } finally {
+    if (previous === undefined) delete process.env["OPTCHAT_HOME"];
+    else process.env["OPTCHAT_HOME"] = previous;
     rmSync(dir, { recursive: true, force: true });
   }
 });

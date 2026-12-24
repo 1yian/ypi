@@ -1,29 +1,24 @@
-import { visibleWidth } from "@earendil-works/pi-tui";
 import { blend, type PaintColor, type Theme } from "./visuals.ts";
 
 const RISE = "\u{E0BA}";
 const FALL = "\u{E0B8}";
 const STERN = "\u{E0BE}";
 const BOW = "\u{E0BC}";
-const MIRRORED = new Map([
-  [RISE, FALL],
-  [FALL, RISE],
-  [STERN, BOW],
-  [BOW, STERN],
-]);
+const PEAK = "\u{1FB3F}";
 const HULL_WIDTH = 7;
 const RIGGING = [
-  [{ column: 3, glyph: RISE, part: "main" }],
+  [{ column: 3, glyph: PEAK, part: "main" }],
   [
-    { column: 2, glyph: RISE, part: "main" },
+    { column: 2, glyph: RISE, part: "jib" },
     { column: 3, glyph: "█", part: "main" },
-    { column: 4, glyph: FALL, part: "jib" },
+    { column: 4, glyph: FALL, part: "main" },
   ],
 ] as const;
 const BOW_WAVE = [0.7, 0.35] as const;
 const WAKE = [0.35] as const;
 const SUN = "\u{F0599} ";
 const MOON = "\u{F0594} ";
+const ORB_WIDTH = 3;
 const SWELL = ["▁", "▂", "▃", "▄"] as const;
 const CREST = SWELL.length - 1;
 const HALF_WAVE_MIN = 9;
@@ -37,12 +32,12 @@ const NIGHT_END = 6;
 
 export const SHIP_TICK_MS = 220;
 export const SHIP_MIN_WIDTH = 24;
-export const SHIP_SKY_ROWS = RIGGING.length;
+const SKY_ROWS = RIGGING.length;
 
 export interface Ship {
   readonly tick: (sailing: boolean) => void;
   readonly moving: () => boolean;
-  readonly render: (theme: Theme, width: number, skyRight: string, now?: Date) => string[];
+  readonly render: (theme: Theme, width: number, now?: Date) => string[];
 }
 
 function scatter(seed: number): number {
@@ -95,12 +90,6 @@ export function createShip(): Ship {
   let swell = 0;
   let span = 0;
 
-  const facing = (glyph: string): string =>
-    direction > 0 ? glyph : (MIRRORED.get(glyph) ?? glyph);
-
-  const boatColumn = (column: number): number =>
-    position + (direction > 0 ? column : HULL_WIDTH - 1 - column);
-
   const displacedWater = (offset: number): number => {
     const ahead = direction > 0 ? offset - HULL_WIDTH : -offset - 1;
     const behind = direction > 0 ? -offset - 1 : offset - HULL_WIDTH;
@@ -142,15 +131,15 @@ export function createShip(): Ship {
   const skyRow = (theme: Theme, width: number, row: number, night: boolean): string[] => {
     const cells: string[] = Array.from({ length: width }, () => " ");
     if (night) {
-      for (let slot = row; slot * STAR_SPACING < width * SHIP_SKY_ROWS; slot += SHIP_SKY_ROWS) {
+      for (let slot = row; slot * STAR_SPACING < width * SKY_ROWS; slot += SKY_ROWS) {
         const column =
-          Math.floor((slot * STAR_SPACING) / SHIP_SKY_ROWS) + (scatter(slot + 7) % STAR_SPACING);
+          Math.floor((slot * STAR_SPACING) / SKY_ROWS) + (scatter(slot + 7) % STAR_SPACING);
         if (column < width) cells[column] = star(theme, slot);
       }
     }
     const colors = paintBoat(theme);
     for (const { column, glyph, part } of RIGGING[row] ?? []) {
-      cells[boatColumn(column)] = theme.style(facing(glyph), { fg: colors[part] });
+      cells[position + column] = theme.style(glyph, { fg: colors[part] });
     }
     return cells;
   };
@@ -166,7 +155,7 @@ export function createShip(): Ship {
       position = Math.max(0, Math.min(span, position));
     },
     moving: () => swell > 0,
-    render(theme, width, skyRight, now = new Date()) {
+    render(theme, width, now = new Date()) {
       span = Math.max(0, width - HULL_WIDTH - 12);
       position = Math.max(0, Math.min(span, position));
       const night = isNight(now);
@@ -174,11 +163,10 @@ export function createShip(): Ship {
       const orb = night
         ? theme.style(MOON, { fg: blend(text, border, 0.25) })
         : theme.style(SUN, { fg: warning });
-      const tail = visibleWidth(skyRight) > 0 ? `${skyRight}  ${orb} ` : `${orb} `;
       const sky = RIGGING.map((_, row) => skyRow(theme, width, row, night));
       const [top = [], ...lower] = sky;
       return [
-        top.slice(0, width - visibleWidth(tail)).join("") + tail,
+        `${top.slice(0, width - ORB_WIDTH).join("")}${orb} `,
         ...lower.map((cells) => cells.join("")),
         waterRow(theme, width),
       ];

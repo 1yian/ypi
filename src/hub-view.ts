@@ -40,6 +40,10 @@ export function lineOf(...parts: readonly (string | Part)[]): Line {
   return { text, spans };
 }
 
+export function button(theme: Theme, text: string, run: () => void): Part {
+  return { text: theme.bg("selectedBg", theme.fg("accent", ` ${text} `)), run };
+}
+
 const asLine = (line: string | Line): Line =>
   typeof line === "string" ? { text: line, spans: [] } : line;
 
