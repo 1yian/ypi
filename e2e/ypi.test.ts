@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -35,7 +35,9 @@ import { createActivityTracker, OPTCHAT_COMPACTING_EVENT } from "../src/activity
 import { renderActivityBorder } from "../src/activity-renderer.ts";
 import { loadCalmPreference, saveCalmPreference } from "../src/calm-state.ts";
 import { loadOptChatConfig } from "../src/config.ts";
+import { createTiersTab } from "../src/hub-tiers.ts";
 import { buildPiLaunchPlan } from "../src/launch.ts";
+import { loadTiers } from "../src/tiers-doc.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 
@@ -1780,6 +1782,63 @@ void test("Pi /tree rewind, /fork isolation, and named-profile pre-session histo
     else process.env["YPI_OPTCHAT"] = prevYpiOptchat;
     if (prevYpiOptchatConfig === undefined) delete process.env["YPI_OPTCHAT_CONFIG"];
     else process.env["YPI_OPTCHAT_CONFIG"] = prevYpiOptchatConfig;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+void test("tier menu creates, describes, and edits a tier by clicking what is on screen", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ypi-tiers-"));
+  const path = join(dir, "tiers.json");
+  const previous = process.env["PI_TIERS_CONFIG"];
+  process.env["PI_TIERS_CONFIG"] = path;
+  writeFileSync(
+    path,
+    JSON.stringify({ tiers: { deep: { description: "Hard work.", chain: ["one/alpha:high"] } } }),
+  );
+  try {
+    const theme = buildThemeFromJson(join(ROOT, "themes", "ypi.json"));
+    const tab = createTiersTab({
+      models: () => [
+        { provider: "one", id: "alpha" },
+        { provider: "two", id: "beta" },
+      ],
+      currentTier: () => "deep",
+      useTier: noop,
+      editJson: noop,
+      onSaved: noop,
+    });
+    const click = (label: string): void => {
+      const lines = tab.render(theme, 120, 24).map((line) => stripTerminalSequences(line));
+      const y = lines.findIndex((line) => line.includes(label));
+      assert.notEqual(y, -1, `${label} is not on screen:\n${lines.join("\n")}`);
+      const x = visibleWidth((lines[y] ?? "").split(label)[0] ?? "");
+      const at = { x, y, screenX: x, screenY: y, width: 120, height: 24 };
+      const keys = { shift: false, alt: false, ctrl: false };
+      tab.handleMouse({ type: "click", button: "left", ...at, ...keys });
+    };
+    click("+ new tier");
+    tab.handleInput("night");
+    click("create");
+    tab.handleInput("Overnight jobs.");
+    click("save");
+    click("add model");
+    click("beta");
+    click("↓");
+    click("› ");
+    assert.deepEqual(loadTiers(path)?.tiers["night"], {
+      chain: ["two/beta:high", "one/alpha:high"],
+      description: "Overnight jobs.",
+    });
+    click("deep");
+    tab.handleInput("e");
+    tab.handleInput("\u001B[H");
+    tab.handleInput("Very ");
+    click("+ new tier");
+    tab.handleInput("\r");
+    assert.equal(loadTiers(path)?.tiers["deep"]?.description, "Very Hard work.");
+  } finally {
+    if (previous === undefined) delete process.env["PI_TIERS_CONFIG"];
+    else process.env["PI_TIERS_CONFIG"] = previous;
     rmSync(dir, { recursive: true, force: true });
   }
 });

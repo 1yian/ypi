@@ -333,6 +333,7 @@ async function createExtensionHarness(
   const prevDir = process.env["YPI_ASYNC_BASH_DIR"];
   const prevTimeout = process.env["YPI_ASYNC_BASH_TIMEOUT_S"];
   const prevRemind = process.env["YPI_ASYNC_BASH_REMIND_S"];
+  process.env["YPI_CALM_FILE"] = join(dir, "ypi-calm");
 
   if (envOverrides.YPI_ASYNC_BASH_DIR !== undefined) {
     process.env["YPI_ASYNC_BASH_DIR"] = envOverrides.YPI_ASYNC_BASH_DIR;

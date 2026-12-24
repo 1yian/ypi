@@ -1,4 +1,4 @@
-import type { TuiMouseEvent } from "@earendil-works/pi-tui";
+import { visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { fit, pad, type Theme } from "./visuals.ts";
 
 export interface HubTab {
@@ -10,18 +10,52 @@ export interface HubTab {
   readonly handleMouse: (event: TuiMouseEvent) => boolean;
 }
 
-export interface ListRow {
+export interface Part {
   readonly text: string;
+  readonly run?: (() => void) | undefined;
+}
+
+interface Span {
+  readonly from: number;
+  readonly to: number;
+  readonly run: () => void;
+}
+
+export interface Line {
+  readonly text: string;
+  readonly spans: readonly Span[];
+}
+
+export function lineOf(...parts: readonly (string | Part)[]): Line {
+  const spans: Span[] = [];
+  let text = "";
+  let at = 0;
+  for (const part of parts) {
+    const { text: piece, run } = typeof part === "string" ? { text: part } : part;
+    const to = at + visibleWidth(piece);
+    if (run !== undefined) spans.push({ from: at, to, run });
+    text += piece;
+    at = to;
+  }
+  return { text, spans };
+}
+
+const asLine = (line: string | Line): Line =>
+  typeof line === "string" ? { text: line, spans: [] } : line;
+
+export interface ListRow {
+  readonly text: string | Line;
   readonly index: number | undefined;
 }
 
 export interface SplitContent {
   readonly rows: readonly ListRow[];
-  readonly detail: readonly string[];
+  readonly detail: readonly (string | Line)[];
 }
 
 const LIST_MAX = 38;
 const LIST_MIN = 22;
+const DIVIDER_WIDTH = 3;
 
 export class SplitView {
   public index = 0;
@@ -31,10 +65,11 @@ export class SplitView {
   private listWidth = LIST_MIN;
   private maxScroll = 0;
   private painted: readonly ListRow[] = [];
+  private shown: readonly Line[] = [];
 
   public static widths(width: number): { readonly list: number; readonly detail: number } {
     const list = Math.max(LIST_MIN, Math.min(LIST_MAX, Math.floor(width * 0.34)));
-    return { list, detail: Math.max(1, width - list - 3) };
+    return { list, detail: Math.max(1, width - list - DIVIDER_WIDTH) };
   }
 
   public select(index: number, count: number): void {
@@ -60,19 +95,21 @@ export class SplitView {
     this.painted = content.rows.slice(this.offset, this.offset + height);
     this.maxScroll = Math.max(0, content.detail.length - height);
     this.scroll = Math.min(this.scroll, this.maxScroll);
-    const shown = content.detail.slice(this.scroll, this.scroll + height);
+    this.shown = content.detail
+      .slice(this.scroll, this.scroll + height)
+      .map((line) => asLine(line));
     const thumb = this.thumb(content.detail.length, height);
 
     return Array.from({ length: height }, (_, line) => {
       const row = this.painted[line];
-      const text = pad(row?.text ?? "", list);
+      const text = pad(asLine(row?.text ?? "").text, list);
       const active = row !== undefined && row.index === this.index;
       const left = active
         ? theme.bg("selectedBg", this.focus === "list" ? theme.bold(text) : text)
         : text;
       const onThumb = line >= thumb.from && line < thumb.to;
       const divider = theme.fg(onThumb ? "accent" : "borderMuted", "│");
-      return `${left} ${divider} ${fit(shown[line] ?? "", detail)}`;
+      return `${left} ${divider} ${fit(this.shown[line]?.text ?? "", detail)}`;
     });
   }
 
@@ -85,6 +122,17 @@ export class SplitView {
 
   public hit(event: TuiMouseEvent): number | undefined {
     return event.x < this.listWidth ? this.painted[event.y]?.index : undefined;
+  }
+
+  public detailPoint(event: TuiMouseEvent): { readonly x: number; readonly line: number } {
+    return { x: event.x - this.listWidth - DIVIDER_WIDTH, line: event.y + this.scroll };
+  }
+
+  public actionAt(event: TuiMouseEvent): (() => void) | undefined {
+    const inList = event.x < this.listWidth;
+    const line = inList ? asLine(this.painted[event.y]?.text ?? "") : this.shown[event.y];
+    const x = inList ? event.x : this.detailPoint(event).x;
+    return line?.spans.find((span) => x >= span.from && x < span.to)?.run;
   }
 
   public handleWheel(event: TuiMouseEvent, count: number): boolean {
