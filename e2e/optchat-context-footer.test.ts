@@ -412,6 +412,7 @@ void test("footer shows OptChat active context instead of raw Pi history after f
       `expected footer to reflect provider-reported OptChat usage, got:\n${afterSuccess}`,
     );
 
+    await harness.runner.emit({ type: "agent_settled", aborted: false });
     const foldCmd = harness.runner.getCommand("fold");
     assert.ok(foldCmd !== undefined, "/fold command must be registered");
     await foldCmd.handler("", harness.runner.createCommandContext());
@@ -671,9 +672,46 @@ void test("a long turn folds on the provider's real token count before it reache
       "900k of a 1M window still fits, so nothing folds",
     );
 
+    const earlyCompaction = await runner.emit({
+      type: "session_before_compact",
+      preparation: {
+        firstKeptEntryId: "",
+        messagesToSummarize: [],
+        turnPrefixMessages: [],
+        isSplitTurn: false,
+        tokensBefore: 900_000,
+        fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+        settings: { enabled: true, reserveTokens: 131_072, keepRecentTokens: 20_000 },
+      },
+      branchEntries: sessionManager.getBranch(),
+      reason: "threshold",
+      willRetry: false,
+      signal: new AbortController().signal,
+    });
+    assert.equal(earlyCompaction?.cancel, true);
+    const uninterrupted = await reply("still here", 910_000);
+    assert.ok(
+      uninterrupted.includes(`"text":"${early}"`),
+      "Pi's own compaction threshold does not touch a turn in progress",
+    );
+    assert.equal(
+      SettingsManager.inMemory({
+        compaction: { reserveTokens: 131_072 },
+      }).getCompactionSettings().reserveTokens,
+      0,
+      "Pi leaves the threshold to OptChat",
+    );
+
     const folded = await reply("c", 975_000);
     assert.equal(folded.includes(`"text":"${early}"`), false, "the early step moved into memory");
     assert.ok(folded.includes('"text":"c"'), "the latest step stays word for word");
+
+    await reply("later step", 300_000);
+    await runner.getCommand("fold")?.handler("", runner.createCommandContext());
+    const foldedByHand = await reply("d", 310_000);
+    assert.ok(foldedByHand.includes("go"), "folding by hand mid-turn keeps the task");
+    assert.equal(foldedByHand.includes('"text":"later step"'), false);
+    assert.ok(foldedByHand.includes('"text":"d"'));
     assert.ok(harness.getScreenText().includes(" <1% "), harness.getScreenText());
     assert.deepEqual(harness.errorNotifications, []);
   } finally {

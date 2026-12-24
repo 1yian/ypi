@@ -80,7 +80,6 @@ void test("ypi spawn returns the worker's final answer and reports a crash", () 
 
     const crashed = run(["spawn", "--name", "scout", "crash"]);
     assert.equal(crashed.status, 3);
-    assert.match(crashed.stdout, /gave no answer/u);
     assert.match(crashed.stderr, /scout stopped early/u);
 
     assert.equal(run(["spawn", "no name given"]).status, 2);

@@ -52,6 +52,7 @@ export function createAutoExitController(
   let unsubTerminalInput: (() => void) | undefined;
   let hasRun = false;
   let pausedByUser = false;
+  let steeredByUser = false;
 
   const clearCountdown = (): void => {
     if (timer !== undefined) {
@@ -70,6 +71,7 @@ export function createAutoExitController(
     activeCtx = undefined;
     hasRun = false;
     pausedByUser = false;
+    steeredByUser = false;
   };
 
   const tryShutdown = (ctx: ExtensionContext): void => {
@@ -86,7 +88,9 @@ export function createAutoExitController(
       activeCtx = ctx;
       if (!ctx.hasUI) return;
       unsubTerminalInput = ctx.ui.onTerminalInput((data) => {
-        if (timer === undefined || !isUserKeyInput(data)) return undefined;
+        if (!isUserKeyInput(data)) return undefined;
+        steeredByUser = true;
+        if (timer === undefined) return undefined;
         pausedByUser = true;
         clearCountdown();
         return undefined;
@@ -104,7 +108,8 @@ export function createAutoExitController(
       clearCountdown();
       const delayMs = readDelayMs();
       if (delayMs === undefined) return;
-      if (!hasRun || event.aborted || dispatchedFollowUp || pausedByUser) return;
+      if (event.aborted && steeredByUser) return;
+      if (!hasRun || dispatchedFollowUp || pausedByUser) return;
       if (ctx.hasPendingMessages()) return;
       if (ctx.hasUI && ctx.ui.getEditorText().trim().length > 0) return;
 

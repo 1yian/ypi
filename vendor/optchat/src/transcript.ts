@@ -269,10 +269,12 @@ export function lastStep(run: readonly AgentMessage[]) {
 /** The run's new `keep` and the size it moves into the view, when what is sent since the last refresh passes the budget.
  * What stays verbatim (the task and the last step) must fit in half the budget: a bigger last step, such as many parallel
  * reads, would otherwise pass the budget again on the next call and refresh every call. It waits for a smaller step instead. */
-export function refreshPoint(run: readonly AgentMessage[], keep: number, budget: number | undefined) {
+export function refreshPoint(run: readonly AgentMessage[], keep: number, budget: number | undefined, requested = false) {
   const cut = lastStep(run), task = run.find(m => m.role === 'user');
-  if (!budget || cut <= keep) return undefined;
+  if (cut <= keep) return undefined;
   const size = chars(run.slice(keep));
+  if (requested) return { cut, size };
+  if (!budget) return undefined;
   if (size <= budget || (task ? messageChars(task) : 0) + chars(run.slice(cut)) > budget / 2) return undefined;
   return { cut, size };
 }
