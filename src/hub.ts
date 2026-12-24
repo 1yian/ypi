@@ -233,10 +233,13 @@ export default function ypiHub(pi: ExtensionAPI): void {
   const register = (name: string, description: string, tab: TabId): void => {
     pi.registerCommand(name, {
       description,
-      getArgumentCompletions: (prefix) =>
-        name === "ypi"
-          ? TAB_IDS.filter((id) => id.startsWith(prefix)).map((id) => ({ value: id, label: id }))
-          : null,
+      getArgumentCompletions: (prefix) => {
+        if (name !== "ypi" || TAB_IDS.some((id) => id === prefix)) return null;
+        return TAB_IDS.filter((id) => id.startsWith(prefix)).map((id) => ({
+          value: id,
+          label: id,
+        }));
+      },
       handler: async (args, ctx) => {
         if (ctx.mode !== "tui") {
           ctx.ui.notify(`/${name} needs the terminal UI`, "warning");
