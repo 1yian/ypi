@@ -151,6 +151,7 @@ export function formatYpiHelp(): string {
     "",
     "Usage:",
     "  ypi [ypi-options] [pi-options...] [prompt...]",
+    "  ypi dream [--force | --status | --log | --install-schedule | --uninstall-schedule]",
     "",
     "ypi options:",
     "  --isolated          Disable global Pi extensions and load only ypi's bundle",
@@ -166,6 +167,9 @@ export function formatYpiHelp(): string {
     "  YPI_OPTCHAT=0       Disable OptChat memory (on by default)",
     "  YPI_OPTCHAT_PROFILE Optional persistent OptChat profile name (default: per-session)",
     "  YPI_OPTCHAT_CONFIG  Explicit path to optchat.json",
+    "  YPI_DREAM=0         Disable automatic nightly/catch-up dreams for main profile",
+    "  YPI_DREAM_MODEL     Override dream model (provider/model-id)",
+    "  YPI_DREAM_THINKING  Override dream thinking level",
     "  YPI_CALM_FILE       Explicit path for persisted /calm state",
   ].join("\n");
 }

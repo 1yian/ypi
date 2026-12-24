@@ -6,9 +6,24 @@ import { z } from "zod";
 const DEFAULT_FOLD_TOKENS = 256_000;
 const DEFAULT_COMPACTOR_PROVIDER = "tier";
 const DEFAULT_COMPACTOR_MODEL = "compact";
+const DEFAULT_DREAM_HOUR = 3;
+const DEFAULT_DREAM_MINUTE = 0;
+const DEFAULT_DREAM_MAX_TURNS = 25;
+const DEFAULT_DREAM_TIMEOUT_MS = 600_000;
 
 const ProfileNameSchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/u);
 const ThinkingLevelSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+const DreamConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  provider: z.string().min(1).optional(),
+  model: z.string().min(1).optional(),
+  thinking: ThinkingLevelSchema.optional(),
+  hour: z.number().int().min(0).max(23).default(DEFAULT_DREAM_HOUR),
+  minute: z.number().int().min(0).max(59).default(DEFAULT_DREAM_MINUTE),
+  maxTurns: z.number().int().min(1).max(200).default(DEFAULT_DREAM_MAX_TURNS),
+  timeoutMs: z.number().int().min(10_000).max(3_600_000).default(DEFAULT_DREAM_TIMEOUT_MS),
+});
 
 const OptChatConfigSchema = z.object({
   enabled: z.boolean().default(true),
@@ -22,9 +37,21 @@ const OptChatConfigSchema = z.object({
   foldOnCacheExpiry: z.boolean().default(true),
   viewBudget: z.number().int().positive().optional(),
   transientCustomTypes: z.array(z.string().min(1)).default([]),
+  dream: DreamConfigSchema.optional(),
 });
 
 type OptChatConfig = z.infer<typeof OptChatConfigSchema>;
+
+export interface ResolvedDreamConfig {
+  readonly enabled: boolean;
+  readonly provider: string | undefined;
+  readonly model: string | undefined;
+  readonly thinking: OptChatConfig["thinking"] | undefined;
+  readonly hour: number;
+  readonly minute: number;
+  readonly maxTurns: number;
+  readonly timeoutMs: number;
+}
 
 export interface ResolvedOptChatConfig {
   readonly configPath: string | undefined;
@@ -37,6 +64,7 @@ export interface ResolvedOptChatConfig {
   readonly foldOnCacheExpiry: boolean;
   readonly viewBudget: number | undefined;
   readonly transientCustomTypes: readonly string[];
+  readonly dream: ResolvedDreamConfig;
 }
 
 function resolveAgentDir(env: NodeJS.ProcessEnv): string {
@@ -54,9 +82,50 @@ function expandPath(raw: string, baseDir: string): string {
   return resolve(baseDir, raw);
 }
 
+function isFalseFlag(raw: string | undefined): boolean {
+  const normalized = raw?.trim().toLowerCase();
+  return (
+    normalized === "0" || normalized === "false" || normalized === "off" || normalized === "no"
+  );
+}
+
 function isDisabledByEnv(env: NodeJS.ProcessEnv): boolean {
-  const raw = env["YPI_OPTCHAT"]?.trim().toLowerCase();
-  return raw === "0" || raw === "false" || raw === "off" || raw === "no";
+  return isFalseFlag(env["YPI_OPTCHAT"]);
+}
+
+function parseDreamModelEnv(
+  env: NodeJS.ProcessEnv,
+): { readonly provider: string; readonly model: string } | undefined {
+  const raw = env["YPI_DREAM_MODEL"]?.trim();
+  if (raw === undefined || raw.length === 0) return undefined;
+  const slash = raw.indexOf("/");
+  if (slash <= 0 || slash >= raw.length - 1) return undefined;
+  return {
+    provider: raw.slice(0, slash),
+    model: raw.slice(slash + 1),
+  };
+}
+
+function resolveDreamConfig(
+  configured: z.infer<typeof DreamConfigSchema> | undefined,
+  env: NodeJS.ProcessEnv,
+): ResolvedDreamConfig {
+  const base = DreamConfigSchema.parse(configured ?? {});
+  const envModel = parseDreamModelEnv(env);
+  const envThinkingRaw = env["YPI_DREAM_THINKING"]?.trim() ?? "";
+  const envThinking =
+    envThinkingRaw.length > 0 ? ThinkingLevelSchema.parse(envThinkingRaw) : undefined;
+
+  return {
+    enabled: !isFalseFlag(env["YPI_DREAM"]) && base.enabled,
+    provider: envModel?.provider ?? base.provider,
+    model: envModel?.model ?? base.model,
+    thinking: envThinking ?? base.thinking,
+    hour: base.hour,
+    minute: base.minute,
+    maxTurns: base.maxTurns,
+    timeoutMs: base.timeoutMs,
+  };
 }
 
 function findOptChatConfigPath(
@@ -105,6 +174,7 @@ export function loadOptChatConfig(
       foldOnCacheExpiry: true,
       viewBudget: undefined,
       transientCustomTypes: [],
+      dream: resolveDreamConfig(undefined, env),
     };
   }
 
@@ -127,5 +197,6 @@ export function loadOptChatConfig(
     foldOnCacheExpiry: parsed.foldOnCacheExpiry,
     viewBudget: parsed.viewBudget,
     transientCustomTypes: parsed.transientCustomTypes,
+    dream: resolveDreamConfig(parsed.dream, env),
   };
 }

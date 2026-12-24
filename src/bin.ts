@@ -1,8 +1,16 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
+import { runDreamCli } from "./dream.ts";
 import { buildPiLaunchPlan, formatYpiHelp } from "./launch.ts";
 
-const plan = buildPiLaunchPlan(process.argv.slice(2));
+const argv = process.argv.slice(2);
+
+if (argv[0] === "dream") {
+  const code = await runDreamCli(argv.slice(1));
+  process.exit(code);
+}
+
+const plan = buildPiLaunchPlan(argv);
 
 if (plan.kind === "help") {
   process.stdout.write(`${formatYpiHelp()}\n`);
