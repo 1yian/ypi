@@ -1,3 +1,4 @@
+import { createInbox } from "./inbox.ts";
 import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -229,6 +230,7 @@ export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
   let ephemeralProfileDir: string | undefined;
   let optchatActive = false;
   const dreamScheduler = createDreamScheduler(config.memoryHome, config.dream);
+  const inbox = createInbox(pi, config.memoryHome);
 
   pi.events.on("ypi:optchat-active", (payload: unknown) => {
     if (isRecord(payload) && typeof payload["active"] === "boolean") {
@@ -294,10 +296,12 @@ export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
 
   pi.on("session_start", (_event, ctx) => {
     dreamScheduler.stop();
+    inbox.stop();
     const activeProfile = findBoundProfile(ctx);
     if (optchatActive && isAutoMemoryProfile(activeProfile)) {
       const profileDir = resolve(config.memoryHome, "profiles", AUTO_MEMORY_PROFILE);
       dreamScheduler.start(profileDir);
+      if (ctx.hasUI) inbox.start();
     }
   });
 
@@ -316,6 +320,7 @@ export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
 
   pi.on("session_shutdown", () => {
     dreamScheduler.stop();
+    inbox.stop();
     optchatActive = false;
     if (ephemeralProfileDir === undefined) return;
     try {

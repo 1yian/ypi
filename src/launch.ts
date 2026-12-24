@@ -153,6 +153,8 @@ export function formatYpiHelp(): string {
     "Usage:",
     "  ypi [ypi-options] [pi-options...] [prompt...]",
     "  ypi dream [--force | --status | --log | --install-schedule | --uninstall-schedule]",
+    '  ypi spawn --name <name> "task"          Run a worker (a live pane inside Herdr)',
+    '  ypi notify [--from <name>] "message"   Leave a message for the main chat',
     "",
     "ypi options:",
     "  --isolated          Disable global Pi extensions and load only ypi's bundle",

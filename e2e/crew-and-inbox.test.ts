@@ -1,0 +1,159 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join, resolve } from "node:path";
+import test from "node:test";
+import { createEventBus } from "@earendil-works/pi-coding-agent";
+import { createInbox } from "../src/inbox.ts";
+
+const BIN = resolve(import.meta.dirname, "..", "src", "bin.ts");
+
+const FAKE_PI = `#!/usr/bin/env node
+const { mkdirSync, writeFileSync } = require("node:fs");
+const { join } = require("node:path");
+const args = process.argv.slice(2);
+const id = args[args.indexOf("--session-id") + 1];
+const task = args.at(-1);
+if (task === "crash") process.exit(3);
+const dir = join(process.env.PI_CODING_AGENT_DIR, "sessions", "work");
+mkdirSync(dir, { recursive: true });
+const say = (role, text) => JSON.stringify({ type: "message", message: { role, content: [{ type: "text", text }] } });
+writeFileSync(join(dir, "2026_" + id + ".jsonl"), [say("user", task), say("assistant", "early note"), say("assistant", "answer to: " + task)].join("\\n") + "\\n");
+`;
+
+const FAKE_HERDR = `#!/usr/bin/env node
+const { spawn } = require("node:child_process");
+const { appendFileSync, existsSync, writeFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+const tab = process.env.FAKE_HERDR_DIR + "/tab";
+appendFileSync(process.env.FAKE_HERDR_DIR + "/calls", args.slice(0, 2).join(" ") + "\\n");
+const reply = (result) => process.stdout.write(JSON.stringify({ result }));
+const verb = args.slice(0, 2).join(" ");
+if (verb === "tab list") reply({ tabs: existsSync(tab) ? [{ tab_id: "t2", label: "crew" }] : [{ tab_id: "t1", label: "1" }] });
+if (verb === "tab create") { writeFileSync(tab, ""); reply({ root_pane: { pane_id: "p2" } }); }
+if (verb === "pane list") reply({ panes: [{ pane_id: "p1", tab_id: "t1" }, { pane_id: "p2", tab_id: "t2" }] });
+if (verb === "pane layout") reply({ layout: { panes: [{ pane_id: "p2", rect: { width: 170, height: 42 } }] } });
+if (verb === "pane split") reply({ pane: { pane_id: "p3" } });
+if (verb === "pane run") spawn("sh", ["-c", args[3]], { stdio: "ignore", detached: true }).unref();
+`;
+
+function setUp() {
+  const dir = mkdtempSync(join(tmpdir(), "ypi-crew-e2e-"));
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "pi"), FAKE_PI, { mode: 0o755 });
+  writeFileSync(join(bin, "herdr"), FAKE_HERDR, { mode: 0o755 });
+  const env = {
+    ...process.env,
+    PATH: `${bin}${delimiter}${process.env["PATH"] ?? ""}`,
+    YPI_PI_BIN: join(bin, "pi"),
+    PI_CODING_AGENT_DIR: join(dir, "agent"),
+    FAKE_HERDR_DIR: dir,
+    HERDR_ENV: "",
+    HERDR_WORKSPACE_ID: "w1",
+  };
+  const run = (args: readonly string[], extra: NodeJS.ProcessEnv = {}, input = "") =>
+    spawnSync(process.execPath, [BIN, ...args], {
+      cwd: dir,
+      encoding: "utf8",
+      env: { ...env, ...extra },
+      input,
+      timeout: 20_000,
+    });
+  return {
+    dir,
+    run,
+    cleanUp: () => {
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+void test("ypi spawn returns the worker's final answer and reports a crash", () => {
+  const { run, cleanUp } = setUp();
+  try {
+    const done = run(["spawn", "--name", "scout"], {}, 'it\'s a "quoted" $HOME task\n');
+    assert.equal(done.status, 0, done.stderr);
+    assert.equal(done.stdout.trim(), 'answer to: it\'s a "quoted" $HOME task');
+
+    const crashed = run(["spawn", "--name", "scout", "crash"]);
+    assert.equal(crashed.status, 3);
+    assert.match(crashed.stdout, /gave no answer/u);
+    assert.match(crashed.stderr, /scout stopped early/u);
+
+    assert.equal(run(["spawn", "no name given"]).status, 2);
+  } finally {
+    cleanUp();
+  }
+});
+
+void test("inside Herdr, workers share one crew tab, split its panes, and still hand back answers", () => {
+  const { dir, run, cleanUp } = setUp();
+  try {
+    const first = run(["spawn", "--name", "one", "it's first"], { HERDR_ENV: "1" });
+    assert.equal(first.status, 0, first.stderr);
+    assert.match(first.stdout, /one is working in Herdr pane p2/u);
+    assert.match(first.stdout, /answer to: it's first/u);
+
+    const second = run(["spawn", "--name", "two", "second"], { HERDR_ENV: "1" });
+    assert.match(second.stdout, /two is working in Herdr pane p3/u);
+    assert.match(second.stdout, /answer to: second/u);
+
+    const crashed = run(["spawn", "--name", "three", "crash"], { HERDR_ENV: "1" });
+    assert.equal(crashed.status, 3);
+
+    const calls = readFileSync(join(dir, "calls"), "utf8").trim().split("\n");
+    assert.equal(calls.filter((call) => call === "tab create").length, 1);
+    assert.equal(calls.filter((call) => call === "pane split").length, 2);
+  } finally {
+    cleanUp();
+  }
+});
+
+void test("ypi notify reaches an open chat at once, and waits for a closed one", async () => {
+  const { dir, run, cleanUp } = setUp();
+  const home = join(dir, "home");
+  const env = { OPTCHAT_HOME: home };
+  try {
+    assert.equal(run(["notify", "--from", "morning check", "Rent is due."], env).status, 0);
+
+    const received: { text: string; wakes: boolean }[] = [];
+    const arrivals = new EventTarget();
+    const inbox = createInbox(
+      {
+        events: createEventBus(),
+        sendMessage: (message, options) => {
+          received.push({
+            text: JSON.stringify(message.content),
+            wakes: options?.triggerTurn === true,
+          });
+          arrivals.dispatchEvent(new Event("arrived"));
+        },
+      },
+      home,
+    );
+    assert.equal(received.length, 0, "nothing arrives while the chat is closed");
+
+    inbox.start();
+    assert.equal(received.length, 1);
+    assert.match(
+      received[0]?.text ?? "",
+      /Automated message from morning check, not from the user.*Rent is due\./u,
+    );
+    assert.equal(received[0]?.wakes, true);
+
+    const next = once(arrivals, "arrived");
+    assert.equal(run(["notify"], env, "Second note.\n").status, 0);
+    await next;
+    assert.match(received[1]?.text ?? "", /Second note\./u);
+    inbox.stop();
+
+    assert.equal(received.length, 2, "each note arrives once");
+    assert.deepEqual(readdirSync(join(home, "profiles", "main", "inbox")), []);
+    assert.equal(run(["notify"], env, "  \n").status, 2, "an empty note is refused");
+  } finally {
+    cleanUp();
+  }
+});
