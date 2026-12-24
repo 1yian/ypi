@@ -4,10 +4,10 @@ import { once } from "node:events";
 import {
   closeSync,
   existsSync,
-  globSync,
   mkdtempSync,
   openSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   watch,
@@ -15,15 +15,18 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
+import { SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
-import { resolveAgentDir } from "./config.ts";
+import { sessionProfileName } from "./config.ts";
 
 const CREW_TAB = "crew";
 const CELL_ASPECT = 2.2;
 const LOCK_PATH = join(tmpdir(), "ypi-crew.lock");
 const LOCK_STALE_MS = 15_000;
 const LOCK_RETRY_MS = 100;
+const PANE_CHECK_MS = 5000;
 
 const SPAWN_HELP = [
   "ypi spawn - Run a ypi worker and wait for its answer",
@@ -120,8 +123,19 @@ function openPane(workspace: string, cwd: string): string {
 }
 
 function workerArgs(job: Job): string[] {
-  const args = ["--session-id", job.sessionId, "--name", job.name];
-  return job.model === undefined ? args : [...args, "--model", job.model];
+  const model = job.model === undefined ? [] : ["--model", job.model];
+  return ["--session-id", job.sessionId, "--name", job.name, ...model, "--"];
+}
+
+const ownProfile = (job: Job): string => sessionProfileName(job.sessionId);
+
+function sessionFile(job: Job): string | undefined {
+  const override = process.env["PI_CODING_AGENT_SESSION_DIR"]?.trim();
+  const dir =
+    override !== undefined && override.length > 0
+      ? override
+      : SettingsManager.create(job.cwd).getSessionDir();
+  return SessionManager.findById(job.cwd, job.sessionId, dir);
 }
 
 interface Answer {
@@ -129,10 +143,8 @@ interface Answer {
   readonly problem: string | undefined;
 }
 
-function readAnswer(sessionId: string): Answer {
-  const [path] = globSync(
-    join(resolveAgentDir(process.env), "sessions", "*", `*${sessionId}.jsonl`),
-  );
+function readAnswer(job: Job): Answer {
+  const path = sessionFile(job);
   if (path === undefined) return { text: "", problem: "it never started" };
   const lines = readFileSync(path, "utf8").trimEnd().split("\n");
   for (const line of lines.toReversed()) {
@@ -149,47 +161,63 @@ function readAnswer(sessionId: string): Answer {
   return { text: "", problem: "it never answered" };
 }
 
-async function waitForFile(dir: string, name: string): Promise<string> {
-  const path = join(dir, name);
-  const watcher = watch(dir);
-  while (!existsSync(path)) await once(watcher, "change");
-  watcher.close();
-  return readFileSync(path, "utf8");
+function paneIsOpen(pane: string): boolean {
+  return spawnSync("herdr", ["pane", "get", pane], { stdio: "ignore" }).status === 0;
 }
 
-async function runInHerdr(job: Job, workspace: string): Promise<number> {
-  const dir = mkdtempSync(join(tmpdir(), "ypi-crew-"));
+async function waitForExit(dir: string, pane: string): Promise<number> {
+  const path = join(dir, "exit");
+  const watcher = watch(dir);
+  try {
+    while (!existsSync(path)) {
+      await Promise.race([once(watcher, "change"), delay(PANE_CHECK_MS)]);
+      if (!existsSync(path) && !paneIsOpen(pane) && !existsSync(path)) return 1;
+    }
+    return Number(readFileSync(path, "utf8"));
+  } finally {
+    watcher.close();
+  }
+}
+
+function workerScript(job: Job, dir: string): string {
   const bin = resolve(import.meta.dirname, "bin.ts");
   const command = [process.execPath, bin, "--auto-exit", ...workerArgs(job)]
     .map((part) => quote(part))
     .join(" ");
+  const partial = quote(join(dir, "exit.tmp"));
   const finish = (code: string): string =>
-    `printf %s ${code} > ${quote(join(dir, "exit.tmp"))}; mv ${quote(join(dir, "exit.tmp"))} ${quote(join(dir, "exit"))}`;
-  writeFileSync(join(dir, "task.md"), job.task);
-  writeFileSync(
-    join(dir, "run.sh"),
-    [
-      `trap ${quote(`${finish("129")}; exit 129`)} HUP TERM`,
-      `${command} "$(cat ${quote(join(dir, "task.md"))})"`,
-      finish("$?"),
-      "",
-    ].join("\n"),
-  );
-  const pane = withLayoutLock(() => openPane(workspace, job.cwd));
-  herdr("pane", "rename", pane, job.name);
-  herdr("pane", "run", pane, `exec sh ${quote(join(dir, "run.sh"))}`);
-  process.stdout.write(
-    `${job.name} is working in Herdr pane ${pane} (session ${job.sessionId}).\n`,
-  );
-  const code = Number(await waitForFile(dir, "exit"));
-  rmSync(dir, { recursive: true, force: true });
-  return code;
+    `printf %s ${code} > ${partial}; mv ${partial} ${quote(join(dir, "exit"))}`;
+  return [
+    `export YPI_OPTCHAT_PROFILE=${quote(ownProfile(job))}`,
+    `trap ${quote(`${finish("129")}; exit 129`)} HUP TERM`,
+    `${command} "$(cat ${quote(join(dir, "task.md"))})"`,
+    finish("$?"),
+    "",
+  ].join("\n");
+}
+
+async function runInHerdr(job: Job, workspace: string): Promise<number> {
+  const dir = mkdtempSync(join(tmpdir(), "ypi-crew-"));
+  try {
+    writeFileSync(join(dir, "task.md"), job.task);
+    writeFileSync(join(dir, "run.sh"), workerScript(job, dir));
+    const pane = withLayoutLock(() => openPane(workspace, job.cwd));
+    herdr("pane", "rename", pane, job.name);
+    herdr("pane", "run", pane, `exec sh ${quote(join(dir, "run.sh"))}`);
+    process.stdout.write(
+      `${job.name} is working in Herdr pane ${pane} (session ${job.sessionId}).\n`,
+    );
+    return await waitForExit(dir, pane);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 function runHeadless(job: Job): number {
   const bin = resolve(import.meta.dirname, "bin.ts");
   const result = spawnSync(process.execPath, [bin, "-p", ...workerArgs(job), job.task], {
     cwd: job.cwd,
+    env: { ...process.env, YPI_OPTCHAT_PROFILE: ownProfile(job) },
     stdio: ["ignore", "ignore", "inherit"],
   });
   return result.status ?? 1;
@@ -217,7 +245,7 @@ export async function runSpawnCli(argv: readonly string[]): Promise<number> {
   }
   const job: Job = {
     name: values.name,
-    cwd: resolve(values.cwd),
+    cwd: realpathSync(values.cwd),
     model: values.model,
     task,
     sessionId: randomUUID(),
@@ -225,7 +253,7 @@ export async function runSpawnCli(argv: readonly string[]): Promise<number> {
   const workspace =
     process.env["HERDR_ENV"] === "1" ? process.env["HERDR_WORKSPACE_ID"] : undefined;
   const code = workspace === undefined ? runHeadless(job) : await runInHerdr(job, workspace);
-  const answer = readAnswer(job.sessionId);
+  const answer = readAnswer(job);
   if (answer.text.length > 0) process.stdout.write(`\n${answer.text}\n`);
   const problem = answer.problem ?? (code === 0 ? undefined : `exit ${code}`);
   if (problem === undefined) return 0;

@@ -5,6 +5,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { isAutoMemoryProfile, renderAutoMemoryForProfile } from "./auto-memory.ts";
 import {
   loadOptChatConfig,
+  sessionProfileName,
   type ResolvedDreamConfig,
   type ResolvedOptChatConfig,
 } from "./config.ts";
@@ -42,12 +43,6 @@ function callExport(mod: unknown, name: string, source: string, args: unknown[])
   const fn: unknown = Reflect.get(mod, name);
   if (typeof fn !== "function") throw new TypeError(`${source} does not export function ${name}`);
   return Reflect.apply(fn, undefined, args);
-}
-
-function sessionProfileName(sessionId: string): string {
-  const cleaned = sessionId.toLowerCase().replaceAll(/[^a-z0-9_-]/gu, "");
-  const suffix = cleaned.length > 0 ? cleaned.slice(0, 20) : Date.now().toString(36);
-  return `s-${suffix}`;
 }
 
 function findBoundProfile(ctx: ExtensionContext): string | undefined {
