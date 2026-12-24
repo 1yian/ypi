@@ -10,5 +10,6 @@
     "e2e/**/*.test.ts"
   ],
   "project": ["src/**/*.ts", "e2e/**/*.ts"],
+  "ignoreBinaries": ["herdr"],
   "ignoreDependencies": ["@ff-labs/pi-fff", "pi-tiers", "pi-web-access"]
 }

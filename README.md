@@ -98,6 +98,12 @@ Run `/calm` inside Pi to toggle zen focus mode (persisted to `~/.pi/agent/ypi-ca
 - **`.` + Enter:** resends the interrupted request as-is without adding a user message (interrupts first if streaming).
 - **`--auto-exit` / `YPI_AUTO_EXIT=1`:** for interactive worker panes (e.g. `fleet-runner` in Herdr) that should exit cleanly once an unattended turn settles. Shows a brief countdown (`YPI_AUTO_EXIT_MS`, default 2500ms); pressing any key, having draft text, or aborting cancels auto-exit so an operator can steer interactively without losing the pane.
 
+## Workers and messages
+
+- **`ypi spawn --name <name> "task"`** runs a `ypi` worker, waits for it, and prints its final answer. Run it as a background bash job and the chat stays free, then wakes with the answer. Pipe a longer task in on stdin, and use `--cwd` or `--model` to choose where and with what it runs.
+- Inside [Herdr](https://herdr.dev), each worker gets a live pane in a `crew` tab, so you can watch it or type to it. The pane closes when the worker finishes. Elsewhere the worker runs without a screen.
+- **`ypi notify --from <name> "message"`** leaves a message for the chat that uses the `main` OptChat profile and wakes it. If that chat is closed, the message arrives when it next opens. Use it from cron, launchd, or any script.
+
 ## Development
 
 ```bash

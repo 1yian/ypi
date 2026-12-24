@@ -804,6 +804,7 @@ export default function ypiTui(pi: ExtensionAPI): void {
     syncTicker();
     requestFooterRender?.();
     const dispatched = flushPendingInterruptAction(ctx);
+    if (tasksState.runningBackground > 0) return;
     autoExit.onAgentSettled(event, ctx, dispatched);
   });
 
