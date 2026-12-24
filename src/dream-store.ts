@@ -4,14 +4,16 @@ import {
   closeSync,
   existsSync,
   fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
+  rmdirSync,
   rmSync,
-  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
@@ -31,6 +33,7 @@ const DreamStateSchema = z.object({
     .optional(),
   lastDreamAt: z.string().optional(),
   lastMessageId: z.number().int().min(-1).optional(),
+  lastMessageDate: z.string().optional(),
   lastAttemptAt: z.string().optional(),
   lastStatus: DreamStatusSchema.optional(),
   lastError: z.string().optional(),
@@ -152,29 +155,30 @@ export function dreamRunsDirPath(profileDir: string): string {
   return resolve(dreamDirPath(profileDir), "runs");
 }
 
-function dreamStagingBasePath(profileDir: string): string {
-  return resolve(dreamDirPath(profileDir), "staging");
+function dreamStagingPath(profileDir: string, runId: string): string {
+  return resolve(dreamDirPath(profileDir), "staging", runId);
 }
 
-export function writePrivateFileAtomic(
-  filePath: string,
-  content: string | Uint8Array,
-  mode = 0o600,
-): void {
-  const parent = dirname(filePath);
-  mkdirSync(parent, { recursive: true, mode: 0o700 });
-  const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  const fd = openSync(tempPath, "w+", mode);
+function tempPathBeside(filePath: string): string {
+  return `${filePath}.${process.pid}.${Date.now()}.tmp`;
+}
+
+function writeSyncedFile(filePath: string, content: string | Uint8Array, mode = 0o600): void {
+  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+  const fd = openSync(filePath, "w+", mode);
   try {
     writeFileSync(fd, content);
     fsyncSync(fd);
   } finally {
     closeSync(fd);
   }
+}
+
+function replaceFile(tempPath: string, filePath: string): void {
   renameSync(tempPath, filePath);
   if (process.platform === "win32") return;
   try {
-    const dirFd = openSync(parent, "r");
+    const dirFd = openSync(dirname(filePath), "r");
     try {
       fsyncSync(dirFd);
     } finally {
@@ -182,6 +186,20 @@ export function writePrivateFileAtomic(
     }
   } catch {
     void 0;
+  }
+}
+
+export function writePrivateFileAtomic(
+  filePath: string,
+  content: string | Uint8Array,
+  mode = 0o600,
+): void {
+  const tempPath = tempPathBeside(filePath);
+  try {
+    writeSyncedFile(tempPath, content, mode);
+    replaceFile(tempPath, filePath);
+  } finally {
+    rmSync(tempPath, { force: true });
   }
 }
 
@@ -283,21 +301,63 @@ export function readActiveDreamLock(
   return info;
 }
 
-function tryCreateLockFile(file: string, info: DreamLockInfo): boolean {
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+function tryLink(existingPath: string, newPath: string): boolean {
   try {
-    const fd = openSync(file, "wx", 0o600);
-    try {
-      writeFileSync(fd, `${JSON.stringify(info)}\n`);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
+    linkSync(existingPath, newPath);
     return true;
   } catch (error) {
     if (isRecord(error) && error["code"] === "EEXIST") return false;
     throw error;
   }
+}
+
+function tryPublishLock(file: string, info: DreamLockInfo): boolean {
+  const draft = `${file}.${info.runId}.tmp`;
+  try {
+    writeSyncedFile(draft, `${JSON.stringify(info)}\n`);
+    return tryLink(draft, file);
+  } finally {
+    rmSync(draft, { force: true });
+  }
+}
+
+export function cleanupDreamStaging(profileDir: string, runId: string): void {
+  try {
+    rmSync(dreamStagingPath(profileDir, runId), { recursive: true, force: true });
+  } catch {
+    void 0;
+  }
+}
+
+function tryRemoveStaleLock(
+  profileDir: string,
+  runId: string,
+  nowMs: number,
+  staleMs: number,
+): boolean {
+  const file = dreamLockPath(profileDir);
+  if (!isLockStale(parseLockFile(file), nowMs, staleMs)) return false;
+  const displaced = `${file}.${runId}.stale`;
+  try {
+    renameSync(file, displaced);
+  } catch {
+    return false;
+  }
+  try {
+    const info = parseLockFile(displaced);
+    if (!isLockStale(info, nowMs, staleMs)) {
+      tryLink(displaced, file);
+      return false;
+    }
+    if (info !== undefined) cleanupDreamStaging(profileDir, info.runId);
+    return true;
+  } finally {
+    rmSync(displaced, { force: true });
+  }
+}
+
+export function ownsDreamLock(profileDir: string, runId: string): boolean {
+  return parseLockFile(dreamLockPath(profileDir))?.runId === runId;
 }
 
 export function acquireDreamLock(
@@ -313,30 +373,15 @@ export function acquireDreamLock(
     runId,
   };
 
-  if (!tryCreateLockFile(file, info)) {
-    const existing = parseLockFile(file);
-    if (!isLockStale(existing, now.getTime(), staleMs)) return undefined;
-    try {
-      unlinkSync(file);
-    } catch {
-      return undefined;
-    }
-    if (!tryCreateLockFile(file, info)) return undefined;
+  if (!tryPublishLock(file, info)) {
+    if (!tryRemoveStaleLock(profileDir, runId, now.getTime(), staleMs)) return undefined;
+    if (!tryPublishLock(file, info)) return undefined;
   }
 
-  let released = false;
   return {
     info,
     release() {
-      if (released) return;
-      released = true;
-      const current = parseLockFile(file);
-      if (current?.runId !== runId) return;
-      try {
-        unlinkSync(file);
-      } catch {
-        void 0;
-      }
+      if (ownsDreamLock(profileDir, runId)) rmSync(file, { force: true });
     },
   };
 }
@@ -380,11 +425,7 @@ function snapshotDirectory(rootDir: string): Map<string, FileSnapshot> {
 
 export function createDreamStaging(profileDir: string, runId: string): DreamStaging {
   const liveMemoryDir = ensureMemoryDir(profileDir);
-  const stagingBase = dreamStagingBasePath(profileDir);
-  if (existsSync(stagingBase)) {
-    rmSync(stagingBase, { recursive: true, force: true });
-  }
-  const root = resolve(stagingBase, runId);
+  const root = dreamStagingPath(profileDir, runId);
   const memoryDir = resolve(root, "memory");
   const agentsMdPath = resolve(root, "AGENTS.md");
   mkdirSync(memoryDir, { recursive: true, mode: 0o700 });
@@ -408,14 +449,6 @@ export function createDreamStaging(profileDir: string, runId: string): DreamStag
     baselineMemory,
     baselineAgentsMd,
   };
-}
-
-export function cleanupDreamStaging(staging: DreamStaging): void {
-  try {
-    rmSync(staging.root, { recursive: true, force: true });
-  } catch {
-    void 0;
-  }
 }
 
 function tryThreeWayMerge(
@@ -470,141 +503,231 @@ function computeTextDiffSummary(
   }
 }
 
-function pruneEmptySubdirs(rootDir: string): void {
-  if (!existsSync(rootDir)) return;
-  const walk = (dir: string): void => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isDirectory()) {
-        const sub = join(dir, entry.name);
-        walk(sub);
-        try {
-          if (readdirSync(sub).length === 0) rmSync(sub, { recursive: true, force: true });
-        } catch {
-          continue;
-        }
-      }
+function pruneEmptySubdirs(dir: string): void {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const sub = join(dir, entry.name);
+    try {
+      pruneEmptySubdirs(sub);
+      rmdirSync(sub);
+    } catch {
+      continue;
     }
-  };
-  walk(rootDir);
+  }
 }
 
-type SingleFileMergeOutcome = "unchanged" | "added" | "updated" | "deleted" | "merged" | "deferred";
+type AppliedOutcome = "added" | "updated" | "deleted" | "merged";
 
-function reconcileSingleFile(
-  workDir: string,
-  targetPath: string,
-  base: FileSnapshot | undefined,
-  dream: FileSnapshot | undefined,
-  live: FileSnapshot | undefined,
-): { readonly outcome: SingleFileMergeOutcome; readonly finalContent: Buffer | undefined } {
-  const baseHash = base?.sha256;
-  const dreamHash = dream?.sha256;
-  const liveHash = live?.sha256;
+interface MergeEntry {
+  readonly name: string;
+  readonly path: string;
+  readonly renamedTo: { readonly name: string; readonly path: string } | undefined;
+  readonly base: FileSnapshot | undefined;
+  readonly dream: FileSnapshot | undefined;
+  readonly live: FileSnapshot | undefined;
+}
 
-  if (dreamHash === baseHash) {
-    return { outcome: "unchanged", finalContent: live?.content };
-  }
-  if (dreamHash === liveHash) {
-    return { outcome: "unchanged", finalContent: live?.content };
-  }
+interface PlannedChange {
+  readonly entry: MergeEntry;
+  readonly outcome: AppliedOutcome;
+  readonly after: FileSnapshot | undefined;
+}
 
-  if (liveHash === baseHash) {
-    if (dream === undefined) {
-      rmSync(targetPath, { force: true });
-      return { outcome: "deleted", finalContent: undefined };
+function isPresent(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (error) {
+    if (isRecord(error) && (error["code"] === "ENOENT" || error["code"] === "ENOTDIR")) {
+      return false;
     }
-    writePrivateFileAtomic(targetPath, dream.content);
-    return {
-      outcome: base === undefined ? "added" : "updated",
-      finalContent: dream.content,
-    };
+    throw error;
   }
+}
 
-  if (live !== undefined && dream !== undefined) {
-    const merged = tryThreeWayMerge(
-      workDir,
-      base?.content ?? Buffer.alloc(0),
-      live.content,
-      dream.content,
-    );
-    if (merged !== undefined) {
-      writePrivateFileAtomic(targetPath, merged);
-      return { outcome: "merged", finalContent: merged };
+function stillHolds(path: string, expected: FileSnapshot | undefined): boolean {
+  return expected === undefined ? !isPresent(path) : readSnapshot(path)?.sha256 === expected.sha256;
+}
+
+function isSameLiveFile(left: string, right: string): boolean {
+  return (
+    readSnapshot(left) !== undefined &&
+    readSnapshot(right) !== undefined &&
+    realpathSync.native(left) === realpathSync.native(right)
+  );
+}
+
+function planChange(workDir: string, entry: MergeEntry): PlannedChange | "unchanged" | "deferred" {
+  const { base, dream, live, renamedTo } = entry;
+  if (dream?.sha256 === base?.sha256 || dream?.sha256 === live?.sha256) {
+    return renamedTo === undefined ? "unchanged" : { entry, outcome: "updated", after: live };
+  }
+  if (live?.sha256 === base?.sha256) {
+    if (dream === undefined) return { entry, outcome: "deleted", after: undefined };
+    return { entry, outcome: base === undefined ? "added" : "updated", after: dream };
+  }
+  if (live === undefined || dream === undefined) return "deferred";
+  const content = tryThreeWayMerge(
+    workDir,
+    base?.content ?? Buffer.alloc(0),
+    live.content,
+    dream.content,
+  );
+  if (content === undefined) return "deferred";
+  return { entry, outcome: "merged", after: { sha256: sha256Buffer(content), content } };
+}
+
+function restoreOriginals(attempted: readonly PlannedChange[]): readonly string[] {
+  const unrestored: string[] = [];
+  for (const { entry, after } of attempted.toReversed()) {
+    try {
+      if (!stillHolds(entry.path, after)) continue;
+      if (entry.live === undefined) rmSync(entry.path);
+      else writePrivateFileAtomic(entry.path, entry.live.content);
+      if (entry.renamedTo !== undefined) renameSync(entry.renamedTo.path, entry.path);
+    } catch {
+      unrestored.push(entry.name);
     }
   }
+  return unrestored;
+}
 
-  return { outcome: "deferred", finalContent: live?.content };
+function commitChanges(planned: readonly PlannedChange[], hasConflicts: boolean) {
+  const writes = planned.flatMap(({ entry, outcome, after }) =>
+    after === undefined
+      ? []
+      : [{ change: { entry, outcome, after }, tempPath: tempPathBeside(entry.path) }],
+  );
+  const attempted: PlannedChange[] = [];
+  const deferred: PlannedChange[] = [];
+  try {
+    for (const { change, tempPath } of writes) writeSyncedFile(tempPath, change.after.content);
+    for (const { change, tempPath } of writes) {
+      const { path, live, renamedTo } = change.entry;
+      if (!stillHolds(path, live)) {
+        deferred.push(change);
+        continue;
+      }
+      attempted.push(change);
+      replaceFile(tempPath, path);
+      if (renamedTo !== undefined) renameSync(path, renamedTo.path);
+    }
+    const keepDeletions = hasConflicts || deferred.length > 0;
+    for (const change of planned.filter(({ after }) => after === undefined)) {
+      if (keepDeletions || !stillHolds(change.entry.path, change.entry.live)) {
+        deferred.push(change);
+        continue;
+      }
+      attempted.push(change);
+      rmSync(change.entry.path);
+    }
+    return { applied: attempted, deferred };
+  } catch (error) {
+    const unrestored = restoreOriginals(attempted);
+    if (unrestored.length === 0) throw error;
+    throw new Error(`Dream merge failed and could not restore ${unrestored.join(", ")}.`, {
+      cause: error,
+    });
+  } finally {
+    for (const { tempPath } of writes) rmSync(tempPath, { force: true });
+  }
+}
+
+function collectMemoryEntries(
+  liveMemoryDir: string,
+  baseline: ReadonlyMap<string, FileSnapshot>,
+  staged: ReadonlyMap<string, FileSnapshot>,
+): readonly MergeEntry[] {
+  const place = (name: string) => ({
+    name: `memory/${name}`,
+    path: resolve(liveMemoryDir, name),
+  });
+  const removed = [...baseline.keys()].filter((name) => !staged.has(name));
+  const renames = new Map<string, string>();
+  for (const name of staged.keys()) {
+    if (baseline.has(name)) continue;
+    const former = removed.find((old) => isSameLiveFile(place(name).path, place(old).path));
+    if (former !== undefined) renames.set(former, name);
+  }
+  const renamedNames = new Set(renames.values());
+  return [...new Set([...baseline.keys(), ...staged.keys()])]
+    .filter((name) => !renamedNames.has(name))
+    .toSorted()
+    .map((name) => {
+      const newName = renames.get(name);
+      return {
+        name: place(name).name,
+        path: place(name).path,
+        renamedTo: newName === undefined ? undefined : place(newName),
+        base: baseline.get(name),
+        dream: staged.get(newName ?? name),
+        live: readSnapshot(place(name).path),
+      };
+    });
 }
 
 export function applyDreamStaging(profileDir: string, staging: DreamStaging): DreamMergeResult {
   const liveMemoryDir = ensureMemoryDir(profileDir);
-  const stagingMemory = snapshotDirectory(staging.memoryDir);
-  const liveMemory = snapshotDirectory(liveMemoryDir);
-
-  const allRelPaths = new Set<string>([
-    ...staging.baselineMemory.keys(),
-    ...stagingMemory.keys(),
-    ...liveMemory.keys(),
-  ]);
-
-  const added: string[] = [];
-  const updated: string[] = [];
-  const deleted: string[] = [];
-  const merged: string[] = [];
-  const deferred: string[] = [];
-
-  for (const relPath of [...allRelPaths].toSorted()) {
-    const targetPath = resolve(liveMemoryDir, relPath);
-    const { outcome } = reconcileSingleFile(
-      staging.root,
-      targetPath,
-      staging.baselineMemory.get(relPath),
-      stagingMemory.get(relPath),
-      liveMemory.get(relPath),
-    );
-    if (outcome === "added") added.push(`memory/${relPath}`);
-    else if (outcome === "updated") updated.push(`memory/${relPath}`);
-    else if (outcome === "deleted") deleted.push(`memory/${relPath}`);
-    else if (outcome === "merged") merged.push(`memory/${relPath}`);
-    else if (outcome === "deferred") deferred.push(`memory/${relPath}`);
+  const stagedMemory = snapshotDirectory(staging.memoryDir);
+  const stagedAgentsMd = readSnapshot(staging.agentsMdPath);
+  if (!ownsDreamLock(profileDir, staging.runId)) {
+    throw new Error("Dream lost its lock before merging; nothing was changed.");
+  }
+  if (
+    !existsSync(staging.memoryDir) ||
+    (staging.baselineAgentsMd !== undefined && stagedAgentsMd === undefined)
+  ) {
+    throw new Error("Dream staging files are missing; nothing was changed.");
   }
 
+  const agentsPath = resolve(profileDir, "AGENTS.md");
+  const agentsEntry: MergeEntry = {
+    name: "AGENTS.md",
+    path: agentsPath,
+    renamedTo: undefined,
+    base: staging.baselineAgentsMd,
+    dream: stagedAgentsMd,
+    live: readSnapshot(agentsPath),
+  };
+  const planned: PlannedChange[] = [];
+  const conflicts: string[] = [];
+  for (const entry of [
+    ...collectMemoryEntries(liveMemoryDir, staging.baselineMemory, stagedMemory),
+    agentsEntry,
+  ]) {
+    const plan = planChange(staging.root, entry);
+    if (plan === "deferred") conflicts.push(entry.name);
+    else if (plan !== "unchanged") planned.push(plan);
+  }
+  const agentsAfter = planned.find(({ entry }) => entry === agentsEntry)?.after;
+  const agentsMdDiff =
+    agentsAfter === undefined
+      ? undefined
+      : computeTextDiffSummary(staging.root, agentsEntry.live?.content, agentsAfter.content);
+
+  const committed = commitChanges(planned, conflicts.length > 0);
   pruneEmptySubdirs(liveMemoryDir);
 
-  const liveAgentsPath = resolve(profileDir, "AGENTS.md");
-  const liveAgents = readSnapshot(liveAgentsPath);
-  const dreamAgents = readSnapshot(staging.agentsMdPath);
-  const agentsOutcome = reconcileSingleFile(
-    staging.root,
-    liveAgentsPath,
-    staging.baselineAgentsMd,
-    dreamAgents,
-    liveAgents,
-  );
+  const deferred = [...conflicts, ...committed.deferred.map(({ entry }) => entry.name)];
+  const named = (outcome: AppliedOutcome): string[] =>
+    committed.applied
+      .filter((change) => change.outcome === outcome && change.entry !== agentsEntry)
+      .map(({ entry }) => entry.renamedTo?.name ?? entry.name);
+  const agentsOutcome = committed.applied.find(({ entry }) => entry === agentsEntry)?.outcome;
 
   let agentsMdStatus: DreamMergeResult["agentsMdStatus"] = "unchanged";
-  if (agentsOutcome.outcome === "added" || agentsOutcome.outcome === "updated") {
-    agentsMdStatus = "updated";
-  } else if (agentsOutcome.outcome === "merged") {
-    agentsMdStatus = "merged";
-  } else if (agentsOutcome.outcome === "deferred") {
-    agentsMdStatus = "deferred";
-    deferred.push("AGENTS.md");
-  }
-
-  const agentsMdDiff =
-    agentsMdStatus === "updated" || agentsMdStatus === "merged"
-      ? computeTextDiffSummary(staging.root, liveAgents?.content, agentsOutcome.finalContent)
-      : undefined;
+  if (deferred.includes(agentsEntry.name)) agentsMdStatus = "deferred";
+  else if (agentsOutcome === "merged") agentsMdStatus = "merged";
+  else if (agentsOutcome !== undefined) agentsMdStatus = "updated";
 
   return {
-    added,
-    updated,
-    deleted,
-    merged,
+    added: named("added"),
+    updated: named("updated"),
+    deleted: named("deleted"),
+    merged: named("merged"),
     deferred,
     agentsMdStatus,
-    agentsMdDiff,
+    agentsMdDiff: agentsOutcome === undefined ? undefined : agentsMdDiff,
   };
 }
 
@@ -612,10 +735,14 @@ function resolveActiveMemoryDir(profileDir: string): string {
   const pointerFile = join(profileDir, "active-memory.json");
   if (!existsSync(pointerFile)) return profileDir;
   const raw: unknown = JSON.parse(readFileSync(pointerFile, "utf8"));
-  if (typeof raw !== "string") return profileDir;
-  if (raw !== "." && !/^memories\/[a-f0-9-]{36}$/u.test(raw)) return profileDir;
-  const candidate = join(profileDir, raw);
-  return existsSync(join(candidate, "main")) ? candidate : profileDir;
+  if (typeof raw !== "string" || (raw !== "." && !/^memories\/[a-f0-9-]{36}$/u.test(raw))) {
+    throw new Error("Invalid active memory pointer.");
+  }
+  const memoryDir = join(profileDir, raw);
+  if (!existsSync(join(memoryDir, "main"))) {
+    throw new Error("Active memory generation is missing.");
+  }
+  return memoryDir;
 }
 
 function readJsonlRecords(dir: string): unknown[] {

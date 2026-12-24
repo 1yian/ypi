@@ -5,7 +5,8 @@ import {
   createGrepToolDefinition,
   createLsToolDefinition,
   createReadToolDefinition,
-  type ExtensionAPI,
+  defineTool,
+  type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
@@ -20,18 +21,6 @@ const tObject = Type.Object.bind(Type);
 const tString = Type.String.bind(Type);
 const tInteger = Type.Integer.bind(Type);
 const tOptional = Type.Optional.bind(Type);
-
-export const DREAM_TOOL_NAMES = [
-  "read",
-  "ls",
-  "find",
-  "grep",
-  "write",
-  "edit",
-  "delete_file",
-  "zoom",
-  "date",
-] as const;
 
 function canonicalizeTargetPath(rawTarget: string): string {
   const resolved = resolve(rawTarget);
@@ -244,22 +233,23 @@ export function createDreamScopedTools(staging: DreamStaging, snapshot: ReadOnly
   return { writeTool, editTool, deleteTool, zoomTool, dateTool };
 }
 
-export function registerDreamTools(
-  pi: ExtensionAPI,
+export function createDreamTools(
   staging: DreamStaging,
   snapshot: ReadOnlyOptChatSnapshot,
-): void {
+): ToolDefinition[] {
   const { writeTool, editTool, deleteTool, zoomTool, dateTool } = createDreamScopedTools(
     staging,
     snapshot,
   );
-  pi.registerTool(createReadToolDefinition(staging.root));
-  pi.registerTool(createLsToolDefinition(staging.root));
-  pi.registerTool(createFindToolDefinition(staging.root));
-  pi.registerTool(createGrepToolDefinition(staging.root));
-  pi.registerTool(writeTool);
-  pi.registerTool(editTool);
-  pi.registerTool(deleteTool);
-  pi.registerTool(zoomTool);
-  pi.registerTool(dateTool);
+  return [
+    defineTool(createReadToolDefinition(staging.root)),
+    defineTool(createLsToolDefinition(staging.root)),
+    defineTool(createFindToolDefinition(staging.root)),
+    defineTool(createGrepToolDefinition(staging.root)),
+    defineTool(writeTool),
+    defineTool(editTool),
+    defineTool(deleteTool),
+    defineTool(zoomTool),
+    defineTool(dateTool),
+  ];
 }
