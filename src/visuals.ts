@@ -117,6 +117,10 @@ export function pad(text: string, width: number): string {
   return fitted + " ".repeat(Math.max(0, width - visibleWidth(fitted)));
 }
 
+export function highlight(theme: Theme, text: string): string {
+  return theme.bg("selectedBg", text.replaceAll("\u001B[0m", "\u001B[39m"));
+}
+
 export function spread(left: string, right: string, width: number): string {
   const rightWidth = visibleWidth(right);
   if (rightWidth === 0) return pad(left, width);
@@ -167,6 +171,9 @@ export interface PanelFrame {
 export function renderPanel(theme: Theme, frame: PanelFrame, width: number): string[] {
   const border = (text: string): string => theme.fg("border", text);
   const inner = Math.max(1, width - 4);
+  const hints = frame.keys.split("  ");
+  while (hints.length > 1 && visibleWidth(hints.join("  ")) > width - 6) hints.splice(-2, 1);
+  const keys = theme.fg("dim", hints.join("  "));
   const rule = (left: string, right: string): string => {
     const head = left.length > 0 ? ` ${left} ` : "";
     const tail = right.length > 0 ? ` ${right} ` : "";
@@ -176,6 +183,6 @@ export function renderPanel(theme: Theme, frame: PanelFrame, width: number): str
   return [
     `${border("╭")}${fit(rule(frame.title, frame.badge ?? ""), width - 2)}${border("╮")}`,
     ...frame.body.map((line) => `${border("│")} ${pad(line, inner)} ${border("│")}`),
-    `${border("╰")}${fit(rule("", theme.fg("dim", frame.keys)), width - 2)}${border("╯")}`,
+    `${border("╰")}${fit(rule("", keys), width - 2)}${border("╯")}`,
   ];
 }

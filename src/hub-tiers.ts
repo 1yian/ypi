@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import {
   fuzzyFilter,
   Input,
@@ -8,18 +9,24 @@ import {
 } from "@earendil-works/pi-tui";
 import {
   button,
+  errorMessage,
+  flow,
   lineOf,
   SplitView,
   type HubTab,
   type Line,
   type ListRow,
   type Part,
+  type SplitContent,
 } from "./hub-view.ts";
 import {
   chainFor,
+  checkedTiersText,
+  checkNewTierName,
   EFFORTS,
+  hasTier,
   isAutoTier,
-  loadTiers,
+  parseTiers,
   readQuota,
   saveTiers,
   tiersPath,
@@ -35,7 +42,7 @@ import {
 } from "./tiers-doc.ts";
 import {
   effortMeter,
-  fit,
+  highlight,
   pad,
   remainingBar,
   shortDuration,
@@ -46,6 +53,8 @@ import {
 } from "./visuals.ts";
 
 const QUOTA_BAR_WIDTH = 16;
+const MIN_QUOTA_BAR_WIDTH = 4;
+const TIGHT_DETAIL = 34;
 const NARROW_DETAIL = 52;
 const NARROW_LIST = 30;
 const PROVIDER_DETAIL = 66;
@@ -65,8 +74,16 @@ export interface TiersTabOptions {
   readonly onSaved: () => void;
 }
 
+type DetailContent = Omit<SplitContent, "rows" | "notice">;
+
 type Prompt =
-  | { readonly kind: "name" | "description"; readonly input: Input }
+  | { readonly kind: "name"; readonly input: Input }
+  | {
+      readonly kind: "description";
+      readonly tier: string;
+      readonly copyOf: string | undefined;
+      readonly input: Input;
+    }
   | {
       readonly kind: "model";
       readonly rung: number | undefined;
@@ -94,13 +111,19 @@ function modelChoices(doc: TiersDoc, models: readonly AvailableModel[]): readonl
 }
 
 const icon = (theme: Theme, glyph: string, enabled: boolean, run: () => void): Part => ({
-  text: theme.fg(enabled ? "accent" : "borderMuted", ` ${glyph} `),
+  text: theme.fg(enabled ? "accent" : "borderMuted", glyph),
   run: enabled ? run : undefined,
 });
 
 function resetText(resetAtMs: number): string {
   return `  resets ${shortDuration(resetAtMs - Date.now())}`;
 }
+
+const later =
+  (run: (value: number) => void, value: number): (() => void) =>
+  () => {
+    run(value);
+  };
 
 function move<T>(items: readonly T[], from: number, to: number): readonly T[] {
   const next = [...items];
@@ -113,6 +136,7 @@ export function createTiersTab(options: TiersTabOptions): HubTab {
   const view = new SplitView();
   const path = tiersPath();
   const undo: TiersDoc[] = [];
+  let source: string | undefined;
   let doc: TiersDoc | undefined;
   let notice = "";
   let scope: Scope;
@@ -120,50 +144,87 @@ export function createTiersTab(options: TiersTabOptions): HubTab {
   let prompt: Prompt | undefined;
   let deleting = false;
 
-  try {
-    doc = loadTiers(path);
-    if (doc === undefined) notice = `no ${path}`;
-  } catch (error) {
-    notice = error instanceof Error ? error.message : String(error);
-  }
-
   const names = (): readonly string[] => Object.keys(doc?.tiers ?? {});
-  const current = options.currentTier();
-  view.select(Math.max(0, names().indexOf(current ?? "")), Math.max(1, names().length));
-
   const tier = (): string => names()[view.index] ?? "";
   const chain = () =>
     doc === undefined ? { rungs: [], inherited: false } : chainFor(doc, scope, tier());
 
-  const commit = (change: (doc: TiersDoc) => TiersDoc): boolean => {
+  const selectTier = (index: number): void => {
+    view.select(index, Math.max(1, names().length));
+    rung = 0;
+    deleting = false;
+    notice = "";
+  };
+
+  const selectNamed = (name: string): void => {
+    const index = names().indexOf(name);
+    selectTier(index === -1 ? view.index : index);
+  };
+
+  const survivesReload = (open: Prompt | undefined): boolean => {
+    if (open === undefined || open.kind === "model" || doc === undefined) return false;
+    return open.kind === "name" || hasTier(doc, open.copyOf ?? open.tier);
+  };
+
+  const reloadIfChanged = (): boolean => {
+    let text = "";
+    let next: TiersDoc | undefined;
+    let problem = "";
+    try {
+      text = readFileSync(path, "utf8");
+      if (text !== source) next = parseTiers(text);
+    } catch (error) {
+      problem = existsSync(path) ? errorMessage(error) : `no ${path}`;
+    }
+    if (text === source) return false;
+    const selected = tier();
+    source = text;
+    doc = next;
+    undo.length = 0;
+    if (scope !== undefined && doc?.rules?.[scope] === undefined) scope = undefined;
+    if (!survivesReload(prompt)) prompt = undefined;
+    selectNamed(selected);
+    notice = problem;
+    return true;
+  };
+
+  reloadIfChanged();
+  if (doc !== undefined) selectNamed(options.currentTier() ?? "");
+
+  const write = (change: (doc: TiersDoc) => TiersDoc): boolean => {
+    if (reloadIfChanged()) {
+      notice = "tiers.json was changed somewhere else, check it and try again";
+      return false;
+    }
     if (doc === undefined) return false;
     try {
-      const next = change(doc);
-      saveTiers(path, next);
-      undo.push(doc);
-      doc = next;
+      source = saveTiers(path, change(doc), options.currentTier());
+      doc = parseTiers(source);
       notice = "";
       options.onSaved();
       return true;
     } catch (error) {
-      notice = error instanceof Error ? error.message : String(error);
+      notice = errorMessage(error);
       return false;
     }
   };
 
-  const setRungs = (rungs: readonly Rung[]): void => {
-    commit((value) => withChain(value, scope, tier(), rungs));
+  const commit = (change: (doc: TiersDoc) => TiersDoc): boolean => {
+    const before = doc;
+    if (before === undefined || !write(change)) return false;
+    undo.push(before);
+    return true;
   };
 
+  const setRungs = (rungs: readonly Rung[]): boolean =>
+    commit((value) => withChain(value, scope, tier(), rungs));
+
   const undoLast = (): void => {
-    const previous = undo.pop();
-    if (previous === undefined) return;
-    saveTiers(path, previous);
-    doc = previous;
-    notice = "";
-    rung = 0;
-    view.select(view.index, names().length);
-    options.onSaved();
+    const previous = undo.at(-1);
+    const selected = tier();
+    if (previous === undefined || !write(() => previous)) return;
+    undo.pop();
+    selectNamed(selected);
   };
 
   const matches = (text: string): readonly string[] => {
@@ -183,7 +244,7 @@ export function createTiersTab(options: TiersTabOptions): HubTab {
     notice = "";
     view.scroll = 0;
     const text = doc?.tiers[tier()]?.description ?? "";
-    prompt = { kind: "description", input: textInput(text) };
+    prompt = { kind: "description", tier: tier(), copyOf: undefined, input: textInput(text) };
   };
 
   const openPicker = (target: number | undefined): void => {
@@ -208,8 +269,8 @@ export function createTiersTab(options: TiersTabOptions): HubTab {
       model: choice.slice(slash + 1),
       effort: replaced?.effort ?? "medium",
     };
-    rung = target ?? rungs.length;
-    setRungs(target === undefined ? [...rungs, picked] : rungs.with(target, picked));
+    const next = target === undefined ? [...rungs, picked] : rungs.with(target, picked);
+    if (setRungs(next)) rung = target ?? rungs.length;
   };
 
   const submitPrompt = (active: Prompt): void => {
@@ -219,15 +280,28 @@ export function createTiersTab(options: TiersTabOptions): HubTab {
       if (choice !== undefined) pickModel(choice, active.rung);
       return;
     }
-    if (active.kind === "description") {
-      if (commit((value) => withDescription(value, tier(), text))) prompt = undefined;
+    if (active.kind === "name") {
+      if (doc === undefined) return;
+      try {
+        checkNewTierName(doc, text);
+        prompt = { kind: "description", tier: text, copyOf: tier(), input: textInput("") };
+        notice = "";
+      } catch (error) {
+        notice = errorMessage(error);
+      }
       return;
     }
-    if (!commit((value) => withNewTier(value, text, tier()))) return;
-    view.select(names().indexOf(text), names().length);
+    const { tier: name, copyOf } = active;
+    const saved = commit((value) =>
+      copyOf === undefined
+        ? withDescription(value, name, text)
+        : withNewTier(value, name, copyOf, text),
+    );
+    if (!saved) return;
+    prompt = undefined;
+    if (copyOf === undefined) return;
+    selectNamed(name);
     view.focus = "detail";
-    rung = 0;
-    openDescription();
   };
 
   const movePick = (active: Prompt, step: number): void => {
@@ -270,54 +344,63 @@ export function createTiersTab(options: TiersTabOptions): HubTab {
     const { rungs } = chain();
     const to = rung + step;
     if (to < 0 || to >= rungs.length) return;
-    setRungs(move(rungs, rung, to));
-    rung = to;
+    if (setRungs(move(rungs, rung, to))) rung = to;
   };
 
   const removeRung = (): void => {
     const { rungs, inherited } = chain();
     if (inherited) return;
     if (rungs.length > 1) {
-      setRungs(rungs.filter((_, index) => index !== rung));
-      rung = Math.min(rung, rungs.length - 2);
+      const kept = rungs.filter((_, index) => index !== rung);
+      if (setRungs(kept)) rung = Math.min(rung, kept.length - 1);
     } else if (scope !== undefined) {
       const rule = scope;
       commit((value) => withoutOverride(value, rule, tier()));
     } else notice = "a tier needs one model";
   };
 
+  const rungEdit = (data: string): (() => void) | undefined => {
+    if (matchesKey(data, "shift+up") || data === "K") return later(moveRung, -1);
+    if (matchesKey(data, "shift+down") || data === "J") return later(moveRung, 1);
+    if (matchesKey(data, "left")) return later(changeEffort, -1);
+    if (matchesKey(data, "right")) return later(changeEffort, 1);
+    if (matchesKey(data, "return")) return later(openPicker, rung);
+    return matchesKey(data, "d") ? removeRung : undefined;
+  };
+
   const handleChain = (data: string): boolean => {
-    const { rungs } = chain();
+    const { length } = chain().rungs;
     if (matchesKey(data, "escape")) view.focus = "list";
-    else if (matchesKey(data, "shift+up") || data === "K") moveRung(-1);
-    else if (matchesKey(data, "shift+down") || data === "J") moveRung(1);
-    else if (matchesKey(data, "up")) rung = Math.max(0, rung - 1);
-    else if (matchesKey(data, "down")) rung = Math.min(rungs.length - 1, rung + 1);
-    else if (matchesKey(data, "left")) changeEffort(-1);
-    else if (matchesKey(data, "right")) changeEffort(1);
-    else if (matchesKey(data, "return")) {
-      openPicker(rung);
-    } else if (matchesKey(data, "a")) {
-      openPicker(undefined);
-    } else if (matchesKey(data, "d")) removeRung();
+    else if (matchesKey(data, "up")) rung = view.movePick(rung, -1, length);
+    else if (matchesKey(data, "down")) rung = view.movePick(rung, 1, length);
+    else if (matchesKey(data, "a")) openPicker(undefined);
     else if (matchesKey(data, "e")) openDescription();
-    else return false;
+    else {
+      const edit = rungEdit(data);
+      if (edit === undefined) return false;
+      if (!view.revealPick()) edit();
+    }
     return true;
   };
 
   const deleteTier = (): void => {
-    if (!deleting) {
-      deleting = true;
+    if (doc === undefined) return;
+    if (deleting) {
+      deleting = false;
+      if (commit((value) => withoutTier(value, tier()))) selectTier(view.index);
       return;
     }
-    deleting = false;
-    commit((value) => withoutTier(value, tier()));
-    view.select(view.index, names().length);
+    try {
+      checkedTiersText(withoutTier(doc, tier()), options.currentTier());
+      deleting = true;
+    } catch (error) {
+      notice = errorMessage(error);
+    }
   };
 
   const handleList = (data: string): boolean => {
-    if (matchesKey(data, "up")) view.select(view.index - 1, names().length);
-    else if (matchesKey(data, "down")) view.select(view.index + 1, names().length);
+    if (matchesKey(data, "up")) selectTier(view.index - 1);
+    else if (matchesKey(data, "down")) selectTier(view.index + 1);
     else if (matchesKey(data, "return") || matchesKey(data, "right")) {
       view.focus = "detail";
       rung = 0;
@@ -330,9 +413,13 @@ export function createTiersTab(options: TiersTabOptions): HubTab {
     return true;
   };
 
+  const editJson = (): void => {
+    options.editJson(path);
+  };
+
   const handleShared = (data: string): boolean => {
     if (matchesKey(data, "z")) undoLast();
-    else if (matchesKey(data, "j")) options.editJson(path);
+    else if (matchesKey(data, "j")) editJson();
     else if (matchesKey(data, "s")) {
       const count = doc?.rules?.length ?? 0;
       const next = scope === undefined ? 0 : scope + 1;
@@ -358,10 +445,11 @@ export function createTiersTab(options: TiersTabOptions): HubTab {
         quota.resetAtMs === undefined || width < NARROW_DETAIL
           ? ""
           : theme.fg("dim", resetText(quota.resetAtMs));
-      const barWidth = Math.min(QUOTA_BAR_WIDTH, width - nameWidth - 10);
-      const bar = remainingBar(theme, left, barWidth);
+      const name = theme.fg("muted", quota.provider.padEnd(nameWidth));
       const amount = theme.fg("text", `${left}%`.padStart(4));
-      return `${theme.fg("muted", quota.provider.padEnd(nameWidth))}  ${bar} ${amount}${reset}`;
+      const barWidth = Math.min(QUOTA_BAR_WIDTH, width - nameWidth - 10);
+      if (barWidth < MIN_QUOTA_BAR_WIDTH) return spread(name, amount, width - 1);
+      return `${name}  ${remainingBar(theme, left, barWidth)} ${amount}${reset}`;
     });
   };
 
@@ -374,19 +462,20 @@ export function createTiersTab(options: TiersTabOptions): HubTab {
     };
     const named = width >= NARROW_DETAIL;
     const provider = width >= PROVIDER_DETAIL;
+    const gap = width < TIGHT_DETAIL ? "" : " ";
     const effortWidth = named ? EFFORT_NAME_WIDTH + 1 : 0;
-    const fixed = 23 + effortWidth + (provider ? PROVIDER_WIDTH + 1 : 0);
+    const fixed = 15 + 8 * gap.length + effortWidth + (provider ? PROVIDER_WIDTH + 1 : 0);
     const modelWidth = Math.max(4, Math.min(26, width - fixed));
     const level = EFFORTS.indexOf(entry.effort);
     const effortName = named
       ? ` ${theme.fg(thinkingToken(entry.effort), pad(entry.effort, EFFORT_NAME_WIDTH))}`
       : "";
     const removable = !inherited && (rungs.length > 1 || scope !== undefined);
-    const place = theme.fg(index === 0 ? "accent" : "dim", `${index + 1}`);
+    const place = theme.fg(index === 0 ? "accent" : "dim", `${index + 1}`.padEnd(2));
     const model = theme.fg("text", pad(shortModel(entry.model), modelWidth));
     const line = lineOf(
       {
-        text: ` ${place}  `,
+        text: ` ${place} `,
         run: () => {
           selectRung(index);
         },
@@ -400,9 +489,10 @@ export function createTiersTab(options: TiersTabOptions): HubTab {
           openPicker(index);
         }),
       },
+      " ",
       icon(
         theme,
-        "‹",
+        `‹${gap}`,
         level > 0,
         on(() => {
           changeEffort(-1);
@@ -411,7 +501,7 @@ export function createTiersTab(options: TiersTabOptions): HubTab {
       `${effortMeter(theme, entry.effort)}${effortName}`,
       icon(
         theme,
-        "›",
+        `${gap}›${gap}`,
         level < EFFORTS.length - 1,
         on(() => {
           changeEffort(1);
@@ -419,7 +509,7 @@ export function createTiersTab(options: TiersTabOptions): HubTab {
       ),
       icon(
         theme,
-        "↑",
+        ` ↑${gap}`,
         index > 0,
         on(() => {
           moveRung(-1);
@@ -427,20 +517,17 @@ export function createTiersTab(options: TiersTabOptions): HubTab {
       ),
       icon(
         theme,
-        "↓",
+        `${gap}↓${gap}`,
         index < rungs.length - 1,
         on(() => {
           moveRung(1);
         }),
       ),
-      icon(theme, "✕", removable, on(removeRung)),
+      icon(theme, `${gap}✕${gap}`, removable, on(removeRung)),
     );
     if (!active) return line;
-    return { ...line, text: theme.bg("selectedBg", theme.bold(pad(line.text, width))) };
+    return { ...line, text: highlight(theme, theme.bold(pad(line.text, width))) };
   };
-
-  const noticeRows = (theme: Theme, width: number): readonly string[] =>
-    notice.length > 0 ? ["", ...wrapTextWithAnsi(theme.fg("error", notice), width)] : [];
 
   const promptRows = (
     theme: Theme,
@@ -452,7 +539,7 @@ export function createTiersTab(options: TiersTabOptions): HubTab {
     const text = active.input.getValue();
     const titles = {
       name: "new tier",
-      description: `when to use ${tier()}`,
+      description: active.kind === "description" ? `when to use ${active.tier}` : "",
       model: active.kind === "model" && active.rung !== undefined ? "swap model" : "add model",
     };
     const head = [
@@ -469,8 +556,7 @@ export function createTiersTab(options: TiersTabOptions): HubTab {
       return [
         ...head,
         ...(more ? [...wrapTextWithAnsi(theme.fg("muted", hint), width), ""] : []),
-        lineOf(save, " ", cancel),
-        ...noticeRows(theme, width),
+        ...flow([save, cancel], width),
       ];
     }
     const found = matches(text);
@@ -486,7 +572,7 @@ export function createTiersTab(options: TiersTabOptions): HubTab {
         width,
       );
       return lineOf({
-        text: from + offset === active.index ? theme.bg("selectedBg", theme.bold(row)) : row,
+        text: from + offset === active.index ? highlight(theme, theme.bold(row)) : row,
         run: () => {
           pickModel(name, active.rung);
         },
@@ -500,16 +586,13 @@ export function createTiersTab(options: TiersTabOptions): HubTab {
     ];
   };
 
-  const tierButtons = (theme: Theme): Line => {
+  const tierButtons = (theme: Theme, width: number): readonly Line[] => {
     if (deleting) {
-      return lineOf(
-        theme.fg("warning", `delete ${tier()}? `),
-        button(theme, "keep", () => {
-          deleting = false;
-        }),
-        " ",
-        button(theme, "delete", deleteTier),
-      );
+      const keep = button(theme, "keep", () => {
+        deleting = false;
+      });
+      const question = { text: theme.fg("warning", `delete ${tier()}?`) };
+      return flow([question, keep, button(theme, "delete", deleteTier)], width);
     }
     const auto = doc !== undefined && isAutoTier(doc, tier());
     const buttons = [
@@ -526,43 +609,54 @@ export function createTiersTab(options: TiersTabOptions): HubTab {
       button(theme, "delete", deleteTier),
       ...(undo.length > 0 ? [button(theme, "undo", undoLast)] : []),
     ];
-    return lineOf(...buttons.flatMap((part, index) => (index === 0 ? [part] : [" ", part])));
+    return flow(buttons, width);
   };
 
-  const detail = (theme: Theme, width: number, height: number): readonly (string | Line)[] => {
-    if (doc === undefined) return [theme.fg("error", notice)];
-    if (prompt !== undefined) return promptRows(theme, prompt, width, height);
+  const detail = (theme: Theme, width: number, height: number): DetailContent => {
+    if (doc === undefined) return { detail: [] };
+    if (prompt !== undefined) {
+      return { detail: promptRows(theme, prompt, width, height), prompting: true };
+    }
     const { rungs, inherited } = chain();
     const description = doc.tiers[tier()]?.description ?? "";
-    const edit = theme.fg("accent", description.length > 0 ? "✎ edit" : "+ add description");
+    const edit = theme.fg(
+      "accent",
+      description.length > 0 ? "✎\u00A0edit" : "+\u00A0add\u00A0description",
+    );
     const intro = wrapTextWithAnsi(
       [...(description.length > 0 ? [theme.fg("muted", description)] : []), edit].join(" "),
       width,
     );
     const quotas = quotaRows(theme, rungs, width);
     const title = theme.fg("accent", tier());
-    return [
+    const head = [
       spread(theme.bold(title), inherited ? theme.fg("dim", "same as base") : "", width),
       ...intro.map((text) => lineOf({ text, run: openDescription })),
       "",
-      ...rungs.map((entry, index) => rungRow(theme, entry, index, width)),
-      lineOf({
-        text: theme.fg("accent", " +  add model"),
-        run: () => {
-          openPicker(undefined);
-        },
-      }),
-      "",
-      tierButtons(theme),
-      ...noticeRows(theme, width),
-      ...(quotas.length > 0 ? ["", ...quotas.map((row) => ` ${row}`)] : []),
     ];
+    return {
+      picked: view.focus === "detail" ? head.length + rung : undefined,
+      detail: [
+        ...head,
+        ...rungs.map((entry, index) => rungRow(theme, entry, index, width)),
+        lineOf({
+          text: theme.fg("accent", " +  add model"),
+          run: () => {
+            openPicker(undefined);
+          },
+        }),
+        "",
+        ...tierButtons(theme, width),
+        ...(quotas.length > 0 ? ["", ...quotas.map((row) => ` ${row}`)] : []),
+      ],
+    };
   };
 
   return {
     id: "tiers",
     label: "⇅ tiers",
     render(theme, width, height) {
+      reloadIfChanged();
       const { list, detail: detailWidth } = SplitView.widths(width);
       const active = options.currentTier();
       const scopes = ["base", ...(doc?.rules ?? []).map((rule, i) => rule.name ?? `rule ${i + 1}`)];
@@ -593,23 +687,23 @@ export function createTiersTab(options: TiersTabOptions): HubTab {
               : theme.fg("dim", `${shortModel(first.model)} `);
           return { text: spread(` ${mark} ${theme.fg("text", name)}`, lead, list), index };
         }),
-        ...(doc === undefined
-          ? []
-          : [
-              {
-                text: lineOf({ text: pad(theme.fg("accent", " + new tier"), list), run: openName }),
-                index: undefined,
-              },
-            ]),
+        {
+          text:
+            doc === undefined
+              ? lineOf(" ", button(theme, "edit json", editJson))
+              : lineOf({ text: pad(theme.fg("accent", " + new tier"), list), run: openName }),
+          index: undefined,
+        },
       ];
       return view.render(
         theme,
-        { rows, detail: detail(theme, detailWidth, height) },
+        { rows, notice, ...detail(theme, detailWidth, height) },
         width,
         height,
       );
     },
     keys(theme) {
+      if (doc === undefined) return "j json  esc";
       if (deleting) return theme.fg("warning", `d again to delete ${tier()}`);
       if (prompt?.kind === "model") return "↑↓ choose  ⏎ pick  esc";
       if (prompt !== undefined) return "⏎ save  esc";
@@ -617,44 +711,43 @@ export function createTiersTab(options: TiersTabOptions): HubTab {
       const undoKey = undo.length > 0 ? "  z undo" : "";
       return view.focus === "detail"
         ? `←→ effort  ⏎ model  a add  d remove  J/K order  e about${undoKey}  esc`
-        : fit(
-            `⏎ edit  u use  n new  e about  t auto  d delete${scoped}  j json${undoKey}  esc`,
-            90,
-          );
+        : `⏎ edit  u use  n new  e about  t auto  d delete${scoped}  j json${undoKey}  esc`;
     },
     handleInput(data) {
       if (prompt !== undefined) return handlePrompt(data, prompt);
-      if (doc === undefined) return false;
-      if (deleting && !matchesKey(data, "d")) {
-        deleting = false;
+      if (doc === undefined) {
+        if (!matchesKey(data, "j")) return false;
+        editJson();
+        return true;
+      }
+      notice = "";
+      if (deleting) {
+        if (matchesKey(data, "d")) deleteTier();
+        else deleting = false;
         return true;
       }
       return (view.focus === "detail" ? handleChain(data) : handleList(data)) || handleShared(data);
     },
     handleMouse(event: TuiMouseEvent) {
-      const count = names().length;
+      const point = view.detailPoint(event);
       if (prompt !== undefined) {
         if (event.type === "wheel") movePick(prompt, Math.sign(event.wheelDelta ?? 0));
-        const { x, line } = view.detailPoint(event);
-        if (line === 1 && x >= 0) prompt.input.handleMouse({ ...event, x, y: 0 });
-      } else if (view.handleWheel(event, count)) return true;
+        if (point?.line === 1) prompt.input.handleMouse({ ...event, x: point.x, y: 0 });
+      } else if (view.handleWheel(event, selectTier)) return true;
       if (event.type !== "click") return prompt !== undefined;
-      const typing = prompt !== undefined && prompt.kind !== "model";
-      if (typing && view.detailPoint(event).x < 0) return true;
+      if (prompt !== undefined && prompt.kind !== "model" && point === undefined) return true;
       const run = view.actionAt(event);
       if (run !== undefined) {
         if (run !== deleteTier) deleting = false;
+        notice = "";
         run();
         return true;
       }
       const hit = view.hit(event);
       if (hit === undefined) return false;
-      if (hit !== view.index) rung = 0;
-      deleting = false;
       prompt = undefined;
-      notice = "";
-      view.select(hit, count);
-      view.focus = "list";
+      selectTier(hit);
+      view.openClicked();
       return true;
     },
   };

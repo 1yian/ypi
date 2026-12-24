@@ -11,9 +11,17 @@ import {
   type DreamRunRecord,
 } from "./dream-store.ts";
 import { loadNotes, type MemoryNote } from "./hub-memory.ts";
-import { lineOf, SplitView, type HubTab, type Line, type ListRow } from "./hub-view.ts";
+import {
+  lineOf,
+  SplitView,
+  type HubTab,
+  type Line,
+  type ListRow,
+  type SplitContent,
+} from "./hub-view.ts";
 import {
   clock,
+  highlight,
   pad,
   shortDuration,
   shortModel,
@@ -23,6 +31,7 @@ import {
 } from "./visuals.ts";
 
 const MAX_NIGHTS = 14;
+const RULES_FILE = "AGENTS.md";
 const DAY_MS = 86_400_000;
 const REFRESH_MS = 1000;
 
@@ -44,13 +53,16 @@ function changesOf(run: DreamRunRecord): readonly DreamChange[] {
   const rules: DreamChange[] =
     merge.agentsMdStatus === "unchanged"
       ? []
-      : [{ mark: merge.agentsMdStatus === "deferred" ? "!" : "~", file: "AGENTS.md" }];
+      : [{ mark: merge.agentsMdStatus === "deferred" ? "!" : "~", file: RULES_FILE }];
   return [
     ...rules,
     ...mark(merge.added, "+"),
     ...mark([...new Set([...merge.updated, ...merge.merged])], "~"),
     ...mark(merge.deleted, "−"),
-    ...mark(merge.deferred, "!"),
+    ...mark(
+      merge.deferred.filter((file) => file !== RULES_FILE),
+      "!",
+    ),
   ];
 }
 
@@ -128,36 +140,32 @@ export function createDreamsTab(options: DreamsTabOptions): HubTab {
     picked = 0;
   };
 
-  const moveInDetail = (step: number): void => {
-    const next = picked + step;
-    if (view.scroll > 0 || next >= openable().length) view.scrollBy(step);
-    else picked = Math.max(0, next);
-  };
-
   const nextDream = (): string => {
     if (schedule === undefined || !schedule.enabled) return "off";
     const at = Date.now() + msUntilNextDream(new Date(), schedule.hour, schedule.minute);
     return new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   };
 
+  const isPicked = (note: MemoryNote | undefined): boolean =>
+    note !== undefined && view.focus === "detail" && openable()[picked]?.path === note.path;
+
   const changeRow = (theme: Theme, change: DreamChange, width: number): string | Line => {
     const note = noteFor(change);
     const mark = paintMark(theme, change.mark, change.mark);
     const file = change.file.replace(/^memory\//u, "");
     if (note === undefined) return `${mark} ${theme.fg("dim", file)}`;
-    const active = view.focus === "detail" && openable()[picked]?.path === note.path;
     const row = pad(`${mark} ${theme.fg("text", note.name)}  ${theme.fg("accent", "›")}`, width);
     return lineOf({
-      text: active ? theme.bg("selectedBg", theme.bold(row)) : row,
+      text: isPicked(note) ? highlight(theme, theme.bold(row)) : row,
       run: () => {
         options.openMemory(note.path);
       },
     });
   };
 
-  const detail = (theme: Theme, width: number): readonly (string | Line)[] => {
+  const detail = (theme: Theme, width: number): Omit<SplitContent, "rows"> => {
     const run = runs[view.index];
-    if (run === undefined) return nightSky(theme, width, `next ${nextDream()}`);
+    if (run === undefined) return { detail: nightSky(theme, width, `next ${nextDream()}`) };
     const at = new Date(run.startedAt).toLocaleString([], {
       weekday: "long",
       month: "short",
@@ -177,16 +185,21 @@ export function createDreamsTab(options: DreamsTabOptions): HubTab {
     const markdown = (text: string): readonly string[] =>
       new Markdown(text, 0, 0, getMarkdownTheme()).render(width);
     const changes = changesOf(run).map((change) => changeRow(theme, change, width));
-    return [
+    const head = [
       `${runGlyph(theme, run)} ${theme.bold(theme.fg("text", at))}`,
       theme.fg("dim", facts.join("  ")),
       "",
+    ];
+    const pickedChange = changesOf(run).findIndex((change) => isPicked(noteFor(change)));
+    const lines = [
+      ...head,
       ...(changes.length > 0 ? [...changes, ""] : []),
       ...(run.error === undefined
         ? []
         : markdown(run.error).map((line) => theme.fg("error", line))),
       ...markdown(run.summary ?? ""),
     ];
+    return { detail: lines, picked: pickedChange === -1 ? undefined : head.length + pickedChange };
   };
 
   return {
@@ -219,7 +232,7 @@ export function createDreamsTab(options: DreamsTabOptions): HubTab {
           return { text: spread(left, `${changeTally(theme, run)} `, list), index };
         }),
       ];
-      return view.render(theme, { rows, detail: detail(theme, detailWidth) }, width, height);
+      return view.render(theme, { rows, ...detail(theme, detailWidth) }, width, height);
     },
     keys: () => {
       if (view.focus === "list") return "⏎ read  r dream now  esc";
@@ -228,13 +241,13 @@ export function createDreamsTab(options: DreamsTabOptions): HubTab {
     handleInput(data) {
       const step = matchesKey(data, "up") ? -1 : matchesKey(data, "down") ? 1 : 0;
       if (step !== 0) {
-        if (view.focus === "detail") moveInDetail(step);
+        if (view.focus === "detail") picked = view.movePick(picked, step, openable().length);
         else selectRun(view.index + step);
         return true;
       }
       const target = view.focus === "detail" ? openable()[picked] : undefined;
       if (target !== undefined && matchesKey(data, "return")) {
-        options.openMemory(target.path);
+        if (!view.revealPick()) options.openMemory(target.path);
         return true;
       }
       if (matchesKey(data, "return") || matchesKey(data, "right")) {
@@ -252,7 +265,7 @@ export function createDreamsTab(options: DreamsTabOptions): HubTab {
       return false;
     },
     handleMouse(event: TuiMouseEvent) {
-      if (view.handleWheel(event, runs.length)) return true;
+      if (view.handleWheel(event, selectRun)) return true;
       if (event.type !== "click") return false;
       const run = view.actionAt(event);
       if (run !== undefined) {
@@ -262,7 +275,7 @@ export function createDreamsTab(options: DreamsTabOptions): HubTab {
       const hit = view.hit(event);
       if (hit === undefined) return false;
       selectRun(hit);
-      view.focus = "list";
+      view.openClicked();
       return true;
     },
   };

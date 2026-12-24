@@ -1,12 +1,15 @@
 import { existsSync, readFileSync } from "node:fs";
+import { basename } from "node:path";
 import type {
   AutocompleteProviderFactory,
   ExtensionAPI,
   ExtensionCommandContext,
+  ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
   matchesKey,
   visibleWidth,
+  wrapTextWithAnsi,
   type Component,
   type TUI,
   type TuiMouseEvent,
@@ -18,15 +21,25 @@ import { readDreamIndicator, writePrivateFileAtomic } from "./dream-store.ts";
 import { spawnDreamWorker } from "./dream-worker.ts";
 import { createDreamsTab } from "./hub-dreams.ts";
 import { createMemoryTab } from "./hub-memory.ts";
-import { createTiersTab } from "./hub-tiers.ts";
-import type { HubTab } from "./hub-view.ts";
-import { parseTiers, saveTiers, tiersPath } from "./tiers-doc.ts";
+import { createTiersTab, type TiersTabOptions } from "./hub-tiers.ts";
+import { errorMessage, lineOf, type HubTab, type Line } from "./hub-view.ts";
+import {
+  hasTier,
+  loadTiers,
+  parseTiers,
+  saveTiers,
+  tiersPath,
+  type TiersDoc,
+} from "./tiers-doc.ts";
 import { renderPanel, type Theme } from "./visuals.ts";
 
 const TAB_IDS = ["dreams", "memory", "tiers"] as const;
 type TabId = (typeof TAB_IDS)[number];
 const TICK_MS = 250;
-const TAB_GAP = 3;
+const TAB_GAP = "   ";
+const TITLE_LEFT = 3;
+const MIN_WIDTH = 24;
+const MIN_BODY_HEIGHT = 5;
 
 type HubExit =
   | { readonly kind: "close" }
@@ -40,7 +53,8 @@ class Hub implements Component {
   private readonly close: () => void;
   private readonly timer: ReturnType<typeof setInterval>;
   private active: number;
-  private tabStarts: readonly number[] = [];
+  private title: Line = lineOf();
+  private fits = true;
 
   public constructor(
     tabs: readonly HubTab[],
@@ -73,34 +87,47 @@ class Hub implements Component {
   }
 
   private bodyHeight(): number {
-    return Math.max(8, Math.min(34, Math.floor(this.tui.terminal.rows * 0.8) - 4));
+    return Math.min(34, Math.floor(this.tui.terminal.rows * 0.8) - 4);
+  }
+
+  private titleLine(shortened: boolean): Line {
+    const { theme } = this;
+    const labels = this.tabs.map(({ label }, index) => {
+      const active = index === this.active;
+      const text = shortened && !active ? label.slice(0, label.indexOf(" ")) : label;
+      return {
+        text: active ? theme.bold(theme.fg("accent", text)) : theme.fg("dim", text),
+        run: () => {
+          this.active = index;
+        },
+      };
+    });
+    return lineOf(...labels.flatMap((part, index) => (index === 0 ? [part] : [TAB_GAP, part])));
   }
 
   public render(width: number): string[] {
     const tab = this.tabs[this.active];
-    if (tab === undefined || width < 24) return [];
+    if (tab === undefined) return [];
     const { theme } = this;
-    const starts: number[] = [];
-    let at = 3;
-    const title = this.tabs
-      .map(({ label }, index) => {
-        starts.push(at);
-        at += visibleWidth(label) + TAB_GAP;
-        return index === this.active
-          ? theme.bold(theme.fg("accent", label))
-          : theme.fg("dim", label);
-      })
-      .join(" ".repeat(TAB_GAP));
-    this.tabStarts = starts;
-    const body = tab.render(theme, width - 4, this.bodyHeight());
-    return renderPanel(theme, { title, body: ["", ...body, ""], keys: tab.keys(theme) }, width);
+    const height = this.bodyHeight();
+    this.fits = width >= MIN_WIDTH && height >= MIN_BODY_HEIGHT;
+    if (!this.fits) return wrapTextWithAnsi(theme.fg("warning", "too small, esc closes"), width);
+    const full = this.titleLine(false);
+    this.title = visibleWidth(full.text) <= width - TITLE_LEFT * 2 ? full : this.titleLine(true);
+    const body = tab.render(theme, width - 4, height);
+    return renderPanel(
+      theme,
+      { title: this.title.text, body: ["", ...body, ""], keys: tab.keys(theme) },
+      width,
+    );
   }
 
   public handleInput(data: string): void {
-    if (matchesKey(data, "ctrl+c")) {
+    if (matchesKey(data, "ctrl+c") || (!this.fits && matchesKey(data, "escape"))) {
       this.close();
       return;
     }
+    if (!this.fits) return;
     if (this.tabs[this.active]?.handleInput(data) !== true) {
       if (matchesKey(data, "tab")) this.active = (this.active + 1) % this.tabs.length;
       else if (matchesKey(data, "shift+tab")) {
@@ -114,9 +141,10 @@ class Hub implements Component {
   }
 
   public handleMouse(event: TuiMouseEvent): TuiMouseEventResult {
+    if (!this.fits) return { handled: true };
     if (event.type === "click" && event.y === 0) {
-      const hit = this.tabStarts.findLastIndex((start) => event.x >= start);
-      if (hit !== -1) this.active = hit;
+      const x = event.x - TITLE_LEFT;
+      this.title.spans.find((span) => x >= span.from && x < span.to)?.run();
     } else {
       this.tabs[this.active]?.handleMouse({ ...event, x: event.x - 2, y: event.y - 2 });
     }
@@ -125,13 +153,51 @@ class Hub implements Component {
   }
 }
 
-async function editFile(ctx: ExtensionCommandContext, path: string): Promise<boolean> {
-  const before = existsSync(path) ? readFileSync(path, "utf8") : "";
-  const after = await ctx.ui.editor(path.split("/").at(-1) ?? path, before);
-  if (after === undefined || after === before) return false;
-  if (path === tiersPath()) saveTiers(path, parseTiers(after));
-  else writePrivateFileAtomic(path, after);
-  return true;
+const readIfPresent = (path: string): string =>
+  existsSync(path) ? readFileSync(path, "utf8") : "";
+
+const bothVersions = (mine: string, theirs: string): string =>
+  ["<<<<<<< your edit", mine, "=======", theirs, ">>>>>>> saved meanwhile", ""].join("\n");
+
+async function editFile(
+  ctx: ExtensionCommandContext,
+  path: string,
+  write: (text: string) => void,
+): Promise<boolean> {
+  let saved = readIfPresent(path);
+  let draft = saved;
+  let title = basename(path);
+  for (;;) {
+    const edited = await ctx.ui.editor(title, draft);
+    const latest = readIfPresent(path);
+    if (edited === undefined || edited === latest) return false;
+    if (latest !== saved) {
+      title = `${basename(path)} changed while you were editing, keep what you want from both`;
+      draft = bothVersions(edited, latest);
+      saved = latest;
+      continue;
+    }
+    try {
+      write(edited);
+      return true;
+    } catch (error) {
+      title = `${basename(path)} is not saved: ${errorMessage(error)}`;
+      draft = edited;
+    }
+  }
+}
+
+function forgetRemovedTiers(pi: ExtensionAPI, ctx: ExtensionContext): void {
+  let doc: TiersDoc | undefined;
+  try {
+    doc = loadTiers(tiersPath());
+  } catch {
+    doc = undefined;
+  }
+  if (doc === undefined) return;
+  for (const { provider, id } of ctx.modelRegistry.getAll()) {
+    if (provider === "tier" && !hasTier(doc, id)) pi.unregisterVirtualModel(provider, id);
+  }
 }
 
 const redirectTiersCommand: AutocompleteProviderFactory = (inner) => ({
@@ -163,6 +229,48 @@ const startDream = (ctx: ExtensionCommandContext): void => {
   });
 };
 
+const showHub = (
+  ctx: ExtensionCommandContext,
+  tab: TabId,
+  tiers: Pick<TiersTabOptions, "currentTier" | "useTier" | "onSaved">,
+  editedPath: string | undefined,
+): Promise<HubExit> =>
+  ctx.ui.custom<HubExit>(
+    (tui, theme, _keys, done) => {
+      const edit = (id: TabId) => (path: string) => {
+        done({ kind: "edit", tab: id, path });
+      };
+      const hub: { current?: Hub } = {};
+      const memory = createMemoryTab({ editFile: edit("memory") });
+      if (editedPath !== undefined) memory.reveal(editedPath);
+      const tabs = [
+        createDreamsTab({
+          startDream: () => {
+            startDream(ctx);
+          },
+          openMemory: (path) => {
+            memory.reveal(path);
+            hub.current?.show("memory");
+          },
+        }),
+        memory,
+        createTiersTab({
+          models: () => ctx.modelRegistry.getAvailable(),
+          editJson: edit("tiers"),
+          ...tiers,
+        }),
+      ];
+      hub.current = new Hub(tabs, TAB_IDS.indexOf(tab), tui, theme, () => {
+        done({ kind: "close" });
+      });
+      return hub.current;
+    },
+    {
+      overlay: true,
+      overlayOptions: { width: "84%", minWidth: 76, maxHeight: "94%", anchor: "center" },
+    },
+  );
+
 export default function ypiHub(pi: ExtensionAPI): void {
   let runningTasks = 0;
   pi.events.on(TASKS_STATE_EVENT, (data: unknown) => {
@@ -170,77 +278,53 @@ export default function ypiHub(pi: ExtensionAPI): void {
     if (state !== undefined) runningTasks = state.runningBackground + state.runningForeground;
   });
 
-  const applyTiers = async (ctx: ExtensionCommandContext): Promise<void> => {
-    if (ctx.isIdle() && runningTasks === 0) {
-      await ctx.reload();
+  const applyTiers = async (
+    ctx: ExtensionCommandContext,
+    wanted: string | undefined,
+  ): Promise<void> => {
+    if (!ctx.isIdle() || runningTasks > 0) {
+      const next = wanted === undefined ? "to use them here" : `and then pick ${wanted}`;
+      ctx.ui.notify(`Tiers saved. /reload when this work is done ${next}.`, "info");
       return;
     }
-    ctx.ui.notify("Tiers saved. /reload when this work is done to use them here.", "info");
+    if (wanted !== undefined) process.env["YPI_TIER_AFTER_RELOAD"] = wanted;
+    try {
+      await ctx.reload();
+    } finally {
+      delete process.env["YPI_TIER_AFTER_RELOAD"];
+    }
   };
-
-  const showHub = (
-    ctx: ExtensionCommandContext,
-    tab: TabId,
-    onTiersSaved: () => void,
-    editedPath: string | undefined,
-  ): Promise<HubExit> =>
-    ctx.ui.custom<HubExit>(
-      (tui, theme, _keys, done) => {
-        const edit = (id: TabId) => (path: string) => {
-          done({ kind: "edit", tab: id, path });
-        };
-        const hub: { current?: Hub } = {};
-        const memory = createMemoryTab({ editFile: edit("memory") });
-        if (editedPath !== undefined) memory.reveal(editedPath);
-        const tabs = [
-          createDreamsTab({
-            startDream: () => {
-              startDream(ctx);
-            },
-            openMemory: (path) => {
-              memory.reveal(path);
-              hub.current?.show("memory");
-            },
-          }),
-          memory,
-          createTiersTab({
-            models: () => ctx.modelRegistry.getAvailable(),
-            currentTier: () => (ctx.model?.provider === "tier" ? ctx.model.id : undefined),
-            useTier: (name) => {
-              const model = ctx.modelRegistry.find("tier", name);
-              if (model !== undefined) void pi.setModel(model);
-            },
-            editJson: edit("tiers"),
-            onSaved: onTiersSaved,
-          }),
-        ];
-        hub.current = new Hub(tabs, TAB_IDS.indexOf(tab), tui, theme, () => {
-          done({ kind: "close" });
-        });
-        return hub.current;
-      },
-      {
-        overlay: true,
-        overlayOptions: { width: "84%", minWidth: 76, maxHeight: "94%", anchor: "center" },
-      },
-    );
 
   const openHub = async (ctx: ExtensionCommandContext, initial: TabId): Promise<void> => {
     let tiersChanged = false;
-    const markTiersChanged = (): void => {
-      tiersChanged = true;
+    let wanted: string | undefined;
+    const tiers = {
+      currentTier: () => wanted ?? (ctx.model?.provider === "tier" ? ctx.model.id : undefined),
+      useTier: (name: string) => {
+        const model = ctx.modelRegistry.find("tier", name);
+        wanted = model === undefined ? name : undefined;
+        if (model !== undefined) void pi.setModel(model);
+      },
+      onSaved: () => {
+        tiersChanged = true;
+      },
     };
-    let exit = await showHub(ctx, initial, markTiersChanged, undefined);
+    let exit = await showHub(ctx, initial, tiers, undefined);
     while (exit.kind === "edit") {
+      const { path, tab } = exit;
+      const write = (text: string): void => {
+        if (tab === "tiers") saveTiers(path, parseTiers(text), tiers.currentTier());
+        else writePrivateFileAtomic(path, text);
+      };
       try {
-        const saved = await editFile(ctx, exit.path);
-        if (saved && exit.tab === "tiers") markTiersChanged();
+        const saved = await editFile(ctx, path, write);
+        if (saved && tab === "tiers") tiersChanged = true;
       } catch (error) {
-        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+        ctx.ui.notify(errorMessage(error), "error");
       }
-      exit = await showHub(ctx, exit.tab, markTiersChanged, exit.path);
+      exit = await showHub(ctx, tab, tiers, path);
     }
-    if (tiersChanged) await applyTiers(ctx);
+    if (tiersChanged || wanted !== undefined) await applyTiers(ctx, wanted);
   };
 
   const register = (name: string, description: string, tab: TabId): void => {
@@ -267,7 +351,12 @@ export default function ypiHub(pi: ExtensionAPI): void {
   register("dream", "What each night's dream changed", "dreams");
   register("memory", "Browse and edit what I remember", "memory");
 
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", async (event, ctx) => {
+    if (event.reason === "reload") {
+      forgetRemovedTiers(pi, ctx);
+      const wanted = ctx.modelRegistry.find("tier", process.env["YPI_TIER_AFTER_RELOAD"] ?? "");
+      if (wanted !== undefined) await pi.setModel(wanted);
+    }
     if (ctx.mode === "tui") ctx.ui.addAutocompleteProvider(redirectTiersCommand);
   });
 }
