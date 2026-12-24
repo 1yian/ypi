@@ -79,13 +79,12 @@ There are several discrete types of memory that you can store in your memory sys
 
 const WHAT_NOT_TO_SAVE_SECTION = `## What NOT to save in memory
 
-- Code patterns, conventions, architecture, file paths, or project structure - these can be derived by reading the current project state.
+- Anything already plain in a repo's code or README - read it there instead.
 - Git history, recent changes, or who-changed-which-file - \`git log\` / \`git blame\` are authoritative.
-- Debugging solutions or fix recipes - the fix is in the code; the commit message has context.
 - Anything already documented in AGENTS.md / CLAUDE.md files.
 - Ephemeral task details: in-progress work, temporary state, current conversation context.
 
-These exclusions apply even when the user explicitly asks you to save. If they ask you to save a PR list or activity summary, ask what was *surprising* or *non-obvious* about it - that is the part worth keeping.`;
+If the user ask you to save a PR list or activity summary, ask what was *surprising* or *non-obvious* about it - that is the part worth keeping.`;
 
 function buildHowToSaveSection(memoryDir: string): string {
   return `## How to save memories
