@@ -969,10 +969,12 @@ void test("AgentSession user steer auto-backgrounds foreground bash, delivers st
   await resourceLoader.reload();
 
   const modelRuntime = await ModelRuntime.create({
+    authPath: join(agentDir, "auth.json"),
     refreshOnCreate: false,
     allowModelNetwork: false,
     modelsPath: null,
   });
+  await modelRuntime.setRuntimeApiKey(TEST_MODEL.provider, "test-key");
   const settingsManager = SettingsManager.inMemory({
     retry: { enabled: false },
   });
