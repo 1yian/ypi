@@ -490,7 +490,12 @@ export default function ypiTui(pi: ExtensionAPI): void {
     requestFooterRender?.();
   });
 
-  let tasksState: TasksStateEvent = { runningBackground: 0, runningForeground: 0, total: 0 };
+  let tasksState: TasksStateEvent = {
+    runningBackground: 0,
+    shownInBar: 0,
+    runningForeground: 0,
+    total: 0,
+  };
   let tasksBarSelected = false;
   let unsubscribeTerminalInput: (() => void) | undefined;
 
@@ -498,7 +503,7 @@ export default function ypiTui(pi: ExtensionAPI): void {
     const parsed = parseTasksStateEvent(data);
     if (parsed === undefined) return;
     tasksState = parsed;
-    if (tasksState.runningBackground <= 0 && tasksBarSelected) {
+    if (tasksState.shownInBar <= 0 && tasksBarSelected) {
       tasksBarSelected = false;
     }
   });
@@ -582,14 +587,14 @@ export default function ypiTui(pi: ExtensionAPI): void {
         },
         isTasksBarSelected: () => tasksBarSelected,
         onSelectTasksBar: (selected) => {
-          if (selected && tasksState.runningBackground <= 0) return false;
+          if (selected && tasksState.shownInBar <= 0) return false;
           if (tasksBarSelected === selected) return selected;
           tasksBarSelected = selected;
           pi.events.emit(TASKS_BAR_SELECT_EVENT, { selected });
           return true;
         },
         onOpenTasks: () => {
-          if (tasksState.runningBackground <= 0) return false;
+          if (tasksState.shownInBar <= 0) return false;
           tasksBarSelected = false;
           pi.events.emit(TASKS_BAR_SELECT_EVENT, { selected: false });
           pi.events.emit(TASKS_OPEN_EVENT, {});
@@ -847,7 +852,7 @@ export default function ypiTui(pi: ExtensionAPI): void {
     toolRows.clear();
     queuedPrompts.length = 0;
     pendingInterruptAction = undefined;
-    tasksState = { runningBackground: 0, runningForeground: 0, total: 0 };
+    tasksState = { runningBackground: 0, shownInBar: 0, runningForeground: 0, total: 0 };
     tasksBarSelected = false;
   });
 }

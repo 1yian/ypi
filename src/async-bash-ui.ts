@@ -41,6 +41,7 @@ const MAX_VIEWPORT_LINES = 18;
 
 export interface TasksStateEvent {
   readonly runningBackground: number;
+  readonly shownInBar: number;
   readonly runningForeground: number;
   readonly total: number;
 }
@@ -69,19 +70,25 @@ function isBackgroundReason(value: unknown): value is BackgroundReason {
   return value === "explicit" || value === "timeout" || value === "user_input";
 }
 
+export function belongsInTasksBar(task: TaskSnapshot): boolean {
+  return task.status === "running" && task.backgroundReason === "explicit";
+}
+
 export function parseTasksStateEvent(data: unknown): TasksStateEvent | undefined {
   if (!isRecord(data)) return undefined;
   const runningBackground = data["runningBackground"];
+  const shownInBar = data["shownInBar"];
   const runningForeground = data["runningForeground"];
   const total = data["total"];
   if (
     typeof runningBackground !== "number" ||
+    typeof shownInBar !== "number" ||
     typeof runningForeground !== "number" ||
     typeof total !== "number"
   ) {
     return undefined;
   }
-  return { runningBackground, runningForeground, total };
+  return { runningBackground, shownInBar, runningForeground, total };
 }
 
 export function parseTasksBarSelectEvent(data: unknown): TasksBarSelectEvent | undefined {
@@ -273,9 +280,7 @@ export function createTasksStatusWidget(
       return { handled: true };
     },
     render(width: number): string[] {
-      const running = provider
-        .listTasks()
-        .filter((task) => task.mode === "background" && task.status === "running");
+      const running = provider.listTasks().filter((task) => belongsInTasksBar(task));
       if (width <= 0 || running.length === 0) return [];
       const selected = provider.isSelected?.() === true;
       const inner = Math.max(1, width - 4);
@@ -429,7 +434,7 @@ class TasksPanel implements Component {
   }
 
   private tasks(): readonly TaskSnapshot[] {
-    return this.listTasks().filter((t) => t.mode === "background" || t.status === "running");
+    return this.listTasks().filter((t) => t.mode === "background");
   }
 
   private resolveSelected(tasks: readonly TaskSnapshot[]): {

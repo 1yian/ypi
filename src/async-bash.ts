@@ -21,6 +21,7 @@ import {
   parseTasksBarSelectEvent,
   renderBackgroundedResult,
   showTasksPanel,
+  belongsInTasksBar,
   TASKS_BACKGROUND_FOREGROUND_EVENT,
   TASKS_BAR_SELECT_EVENT,
   TASKS_OPEN_EVENT,
@@ -310,8 +311,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
   const syncWidget = (): void => {
     if (activeCtx?.hasUI !== true) return;
     const tasks = manager.listTasks();
-    const runningBg = tasks.some((t) => t.mode === "background" && t.status === "running");
-    const shouldMount = !panelOpen && runningBg;
+    const shouldMount = !panelOpen && tasks.some((t) => belongsInTasksBar(t));
     if (shouldMount) {
       if (!widgetMounted) {
         widgetMounted = true;
@@ -367,12 +367,14 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
     const runningForeground = tasks.filter(
       (t) => t.mode === "foreground" && t.status === "running",
     ).length;
-    if (runningBackground === 0 && barSelected) {
+    const shownInBar = tasks.filter((t) => belongsInTasksBar(t)).length;
+    if (shownInBar === 0 && barSelected) {
       barSelected = false;
       pi.events.emit(TASKS_BAR_SELECT_EVENT, { selected: false });
     }
     pi.events.emit(TASKS_STATE_EVENT, {
       runningBackground,
+      shownInBar,
       runningForeground,
       total: tasks.length,
     });
@@ -669,6 +671,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
     pi.events.emit(TASKS_BAR_SELECT_EVENT, { selected: false });
     pi.events.emit(TASKS_STATE_EVENT, {
       runningBackground: 0,
+      shownInBar: 0,
       runningForeground: 0,
       total: 0,
     });

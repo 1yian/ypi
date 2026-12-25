@@ -659,9 +659,11 @@ void test("foreground timeout auto-backgrounds without interrupting the process 
     const taskId = extractTag(xml, "id");
     const outputFile = extractTag(xml, "output_file");
     assert.equal(extractTag(xml, "remind_after"), "disabled");
-    const widgetText = harness.renderTasksWidget();
-    assert.ok(widgetText !== undefined && widgetText.includes("before-timeout"));
-    assert.equal(harness.widgets.get(TASKS_WIDGET_KEY)?.placement, "belowEditor");
+    assert.equal(
+      harness.widgets.get(TASKS_WIDGET_KEY),
+      undefined,
+      "a command moved aside by its timeout stays out of the strip",
+    );
 
     await waitForCondition(() => harness.sentMessages.length === 1);
     const notif = harness.sentMessages[0];
@@ -1248,6 +1250,7 @@ void test("Claude Code-style TUI shows below-editor strip, live output panel via
     assert.equal(collapsedRow.includes("lines"), false);
     assert.equal(collapsedRow.includes("<task-backgrounded>"), false);
 
+    assert.equal(harness.widgets.get(TASKS_WIDGET_KEY)?.placement, "belowEditor");
     editor.handleInput("\u001B[B");
     const selectedStrip = harness.renderTasksWidget(100);
     assert.ok(selectedStrip !== undefined);
@@ -1347,6 +1350,11 @@ void test("Claude Code-style TUI shows below-editor strip, live output panel via
     assert.ok(fgXml.includes("<task-backgrounded>"));
     assert.equal(extractTag(fgXml, "reason"), "user_input");
     const fgId = extractTag(fgXml, "id");
+    assert.equal(
+      harness.widgets.get(TASKS_WIDGET_KEY),
+      undefined,
+      "a command moved aside by input stays out of the strip",
+    );
     await harness.executeTask({ action: "stop", id: fgId });
 
     await harness.runner.emit({ type: "session_shutdown", reason: "quit" });
