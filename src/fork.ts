@@ -103,6 +103,16 @@ function unanswered(messages: readonly AgentMessage[]): AgentMessage[] {
   );
 }
 
+function declaredTools(messages: readonly AgentMessage[]): string[] {
+  const names = new Set<string>();
+  for (const message of messages) {
+    if (message.role !== "system") continue;
+    for (const tool of message.toolsRemoved ?? []) names.delete(tool.name);
+    for (const tool of message.toolsAdded ?? []) names.add(tool.name);
+  }
+  return [...names];
+}
+
 function canonicalPath(path: string): string {
   if (existsSync(path)) return realpathSync(path);
   const parent = dirname(path);
@@ -190,6 +200,10 @@ export async function startFork(pi: ExtensionAPI, path: string): Promise<void> {
   let turns = 0;
 
   registerRecallTools(pi, fork.chatDir);
+
+  pi.on("before_agent_start", () => {
+    pi.setActiveTools([...new Set([...pi.getActiveTools(), ...declaredTools(inherited)])]);
+  });
 
   pi.on("context_with_system", (event) => ({
     messages: [...inherited, ...event.messages.filter((message) => message.role !== "system")],

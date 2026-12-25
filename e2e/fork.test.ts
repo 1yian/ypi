@@ -84,14 +84,14 @@ function withoutMarks(value: unknown): unknown {
   );
 }
 
-const usable = (id: string) => ({
+const usable = (id: string, compat: object) => ({
   id,
   name: id,
   reasoning: true,
   contextWindow: 200_000,
   maxTokens: 8000,
   input: ["text"],
-  compat: { supportsMidConvoEffort: true, forceAdaptiveThinking: true },
+  compat: { supportsMidConvoEffort: true, forceAdaptiveThinking: true, ...compat },
 });
 
 const markedText = (request: ModelRequest): string[] =>
@@ -149,7 +149,7 @@ function sse(request: ModelRequest, reply: Call | string, id: number): string {
     .join("");
 }
 
-async function setUp(t: TestContext, script: Script) {
+async function setUp(t: TestContext, script: Script, compat: object = {}) {
   const requests: ModelRequest[] = [];
   const server = createServer((request, response) => {
     let body = "";
@@ -187,7 +187,7 @@ async function setUp(t: TestContext, script: Script) {
           baseUrl: `http://127.0.0.1:${address.port}`,
           apiKey: "x",
           api: "anthropic-messages",
-          models: [usable("usual"), usable("other")],
+          models: [usable("usual", compat), usable("other", compat)],
         },
       },
     }),
@@ -441,4 +441,30 @@ void test("codemode is on by default, and a fork's scripts keep the fork's limit
     /Script failed.*A fork never writes to the chat it was forked from\./u,
   );
   assert.equal(existsSync(sneaky), false);
+});
+
+void test("a fork can use the web tools its chat turned on mid-conversation", async (t) => {
+  const stored: Call = { name: "get_search_content", args: { responseId: "none" } };
+  let enabled = false;
+  const lab = await setUp(
+    t,
+    (request) => {
+      const answered = /tool_result/u.test(JSON.stringify(conversation(request).at(-1)));
+      if (isFork(request)) return answered ? "done" : stored;
+      if (!enabled && lastSaid(request).includes("go online")) {
+        enabled = true;
+        return { name: "web_enable", args: {} };
+      }
+      return answered ? "online" : "noted";
+    },
+    { supportsMidConvoSystemMessages: true, supportsMidConvoToolChanges: true },
+  );
+  await lab.say("go online");
+
+  const forked = await lab.ypi("spawn", "--fork-from", "main", "Implement this.");
+
+  assert.equal(forked.code, 0, forked.stderr);
+  const results = toolResults(lab.requests.at(-1) ?? assert.fail());
+  assert.doesNotMatch(results, /Tool get_search_content not found/u);
+  assert.match(results, /No stored results|not found for|Not found/u);
 });
