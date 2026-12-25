@@ -176,12 +176,14 @@ function parseOptchatContextEvent(data: unknown): { readonly tokens: number | nu
   return undefined;
 }
 
+type ContextUsage = ReturnType<ExtensionContext["getContextUsage"]>;
+
 function resolveContextUsage(
   ctx: ExtensionContext,
+  piUsage: ContextUsage,
   optchatActive: boolean,
   optchatContextTokens: number | undefined,
-): ReturnType<ExtensionContext["getContextUsage"]> {
-  const piUsage = ctx.getContextUsage();
+): ContextUsage {
   if (!optchatActive || optchatContextTokens === undefined) {
     return piUsage;
   }
@@ -393,11 +395,25 @@ export default function ypiTui(pi: ExtensionAPI): void {
     tickerSync.run?.();
   });
 
+  let usageCache: { readonly key: string; readonly usage: ContextUsage } | undefined;
+  const readPiUsage = (ctx: ExtensionContext): ContextUsage => {
+    const session = ctx.sessionManager;
+    const model = ctx.model;
+    const key = [session.getSessionId(), session.getLeafId(), model?.provider, model?.id].join(":");
+    if (usageCache?.key !== key) usageCache = { key, usage: ctx.getContextUsage() };
+    return usageCache.usage;
+  };
+
   const contextStatus = (): ContextStatus => {
     const usage =
       activeCtx === undefined
         ? undefined
-        : resolveContextUsage(activeCtx, optchatActive, optchatContextTokens);
+        : resolveContextUsage(
+            activeCtx,
+            readPiUsage(activeCtx),
+            optchatActive,
+            optchatContextTokens,
+          );
     if (usage === undefined || usage.contextWindow <= 0) {
       return { tokens: null, window: undefined, ratio: null, shown: 0 };
     }
