@@ -1,13 +1,13 @@
 import { Container, fuzzyFilter, getKeybindings, Input, SelectList, SettingsList, Spacer, Text, type Component, type SelectItem, type SettingItem } from '@earendil-works/pi-tui';
 import { DynamicBorder, type ExtensionContext, type Theme } from '@earendil-works/pi-coding-agent';
-import { defaults, THINKING, type ProfileConfig } from './profiles.ts';
+import { defaults, THINKING, type ChatConfig } from './chats.ts';
 import { invalid, isNumberKey, percent, SETTING_KEYS, SETTINGS, type NumberKey, type SettingKey } from './settings.ts';
 import type { ModelChoice } from './compactor.ts';
 import type { ThinkingLevel } from '@earendil-works/pi-agent-core';
 
 type Role = 'compactor' | 'subagent';
 const ROLES: Record<Role, { label: string; description: string; applies: string }> = {
-  compactor: { label: 'Compactor model', description: 'Writes memory summaries, imports and connected-window handoffs. Shortcut: /optchat model.', applies: 'Applies to the next summary.' },
+  compactor: { label: 'Compactor model', description: 'Writes memory summaries and imports. Shortcut: /optchat model.', applies: 'Applies to the next summary.' },
   subagent: { label: 'Subagent model', description: 'Runs every subagent. Shortcut: /optchat agents model.', applies: 'Applies to subagents started after this.' },
 };
 const modelName = (choice: ModelChoice) => `${choice.provider}/${choice.model}`;
@@ -21,11 +21,11 @@ const show = (key: SettingKey, value: number | boolean) => {
 };
 
 interface Options {
-  profile: string; config: ProfileConfig;
+  chat: string; config: ChatConfig;
   /** Each model with the thinking levels Pi can send it (Sonnet 5.5 has no "off"). */
   models: { name: string; thinking: readonly ThinkingLevel[] }[];
-  /** Saves the whole profile config; throws if it can't be written. */
-  save: (config: ProfileConfig) => void;
+  /** Saves the whole chat config; throws if it can't be written. */
+  save: (config: ChatConfig) => void;
   subagents?: boolean;
 }
 
@@ -114,28 +114,28 @@ class ModelStep extends Container {
   handleInput(data: string) { this.active.handleInput(data); }
 }
 
-/** Saves a change to the profile config and applies it in memory; returns the reason if it couldn't be written. */
-function update(o: Options, patch: Partial<ProfileConfig>) {
+/** Saves a change to the chat config and applies it in memory; returns the reason if it couldn't be written. */
+function update(o: Options, patch: Partial<ChatConfig>) {
   try { o.save({ ...o.config, ...patch }); }
   catch (error) { return `Could not save: ${error instanceof Error ? error.message : String(error)}`; }
   Object.assign(o.config, patch);
   return undefined;
 }
 /** Bordered, titled like Pi's own dialogs. */
-export function frame(theme: Theme, title: string, profile: string | undefined, body: Component[]) {
+export function frame(theme: Theme, title: string, chat: string | undefined, body: Component[]) {
   const page = new Container();
-  for (const child of [new DynamicBorder(s => theme.fg('border', s)), new Text(`${theme.bold(theme.fg('accent', title))}${profile ? theme.fg('muted', ` · ${profile}`) : ''}`, 1, 0),
+  for (const child of [new DynamicBorder(s => theme.fg('border', s)), new Text(`${theme.bold(theme.fg('accent', title))}${chat ? theme.fg('muted', ` · ${chat}`) : ''}`, 1, 0),
     ...body, new DynamicBorder(s => theme.fg('border', s))]) page.addChild(child);
   return page;
 }
 
-/** The page itself: Pi's settings list over this profile's config, one row per setting, saved on change. */
+/** The page itself: Pi's settings list over this chat's config, one row per setting, saved on change. */
 export function settingsPage(theme: Theme, o: Options, close: () => void, redraw = () => {}) {
   const { config } = o;
   const notice = new Text('', 2, 0);
   const marker = (same: boolean, fallback: string) => theme.fg('dim', same ? '  default' : `  default ${fallback}`);
   const value = (key: SettingKey, current: number | boolean) => `${show(key, current)}${marker(current === SETTINGS[key].default, show(key, SETTINGS[key].default))}`;
-  const apply = (patch: Partial<ProfileConfig>, what: string, applies: string) => {
+  const apply = (patch: Partial<ChatConfig>, what: string, applies: string) => {
     const problem = update(o, patch);
     if (!problem) notice.setText(theme.fg('success', `Saved ${what}. `) + theme.fg('muted', applies));
     return problem;
@@ -177,7 +177,7 @@ export function settingsPage(theme: Theme, o: Options, close: () => void, redraw
     const problem = apply({ [key]: on }, `${SETTINGS[key].label.toLowerCase()} ${on ? 'on' : 'off'}`, SETTINGS[key].applies);
     if (problem) { list.updateValue(key, value(key, config[key])); notice.setText(theme.fg('error', problem)); }
   }, close);
-  const page = frame(theme, 'OptChat settings', o.profile, [
+  const page = frame(theme, 'OptChat settings', o.chat, [
     new Text(theme.fg('dim', 'Saved as you change them · Victor\'s recipe by default, except Previous exchange, Summary size tolerance and Group subagent reports'), 1, 0),
     new Spacer(1), list, notice]);
   return Object.assign(page, { handleInput: (data: string) => { notice.setText(''); list.handleInput(data); redraw(); } });
@@ -190,7 +190,7 @@ export function modelPicker(theme: Theme, role: Role, o: Options, close: (choice
     if (!problem) close(choice);
     return problem;
   }, () => close());
-  return Object.assign(frame(theme, 'OptChat', o.profile, [new Spacer(1), step]), { handleInput: (data: string) => { step.handleInput(data); redraw(); } });
+  return Object.assign(frame(theme, 'OptChat', o.chat, [new Spacer(1), step]), { handleInput: (data: string) => { step.handleInput(data); redraw(); } });
 }
 
 export function showSettings(ctx: ExtensionContext, o: Options) {

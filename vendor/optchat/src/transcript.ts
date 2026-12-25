@@ -251,7 +251,7 @@ export function messageChars(message: AgentMessage) {
     : block.type === 'toolCall' ? JSON.stringify(block.arguments).length : block.type === 'image' ? IMAGE_CHARS : 0), 0);
 }
 /** The share of the model's window the current turn's verbatim messages may fill before they move into memory (#146): the
- * profile's Turn refresh threshold, unless `OPTCHAT_REFRESH_AT` gives one (0 turns it off). */
+ * chat's Turn refresh threshold, unless `OPTCHAT_REFRESH_AT` gives one (0 turns it off). */
 export function refreshFraction(setting: number, env = process.env.OPTCHAT_REFRESH_AT) {
   const override = env?.trim() ? Number(env) : NaN;
   return Number.isFinite(override) ? override : setting;

@@ -8,7 +8,7 @@ import {
   matchesKey,
   type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
-import { autoMemoryProfileDir, memoryDirPath, memoryIndexPath } from "./auto-memory.ts";
+import { mainChatDir, memoryDirPath, memoryIndexPath } from "./auto-memory.ts";
 import { writePrivateFileAtomic } from "./dream-store.ts";
 import {
   button,
@@ -90,10 +90,10 @@ function markdownPaths(dir: string): readonly string[] {
   }
 }
 
-export function loadNotes(profileDir: string): readonly MemoryNote[] {
-  const rules = readNote(resolve(profileDir, "AGENTS.md"), "Rules");
-  const index = readNote(memoryIndexPath(profileDir), "Index");
-  const notes = markdownPaths(memoryDirPath(profileDir))
+export function loadNotes(chatDir: string): readonly MemoryNote[] {
+  const rules = readNote(resolve(chatDir, "AGENTS.md"), "Rules");
+  const index = readNote(memoryIndexPath(chatDir), "Index");
+  const notes = markdownPaths(memoryDirPath(chatDir))
     .flatMap((path) => readNote(path))
     .filter((note) => note.fileId !== index[0]?.fileId);
   return [
@@ -106,11 +106,11 @@ export function loadNotes(profileDir: string): readonly MemoryNote[] {
   ];
 }
 
-function forgetNote(profileDir: string, note: MemoryNote): void {
+function forgetNote(chatDir: string, note: MemoryNote): void {
   rmSync(note.path, { force: true });
-  const indexPath = memoryIndexPath(profileDir);
+  const indexPath = memoryIndexPath(chatDir);
   if (!existsSync(indexPath)) return;
-  const link = `(${relative(memoryDirPath(profileDir), note.path)})`;
+  const link = `(${relative(memoryDirPath(chatDir), note.path)})`;
   const lines = readFileSync(indexPath, "utf8").split("\n");
   const kept = lines.filter((line) => !line.includes(link));
   if (kept.length !== lines.length) writePrivateFileAtomic(indexPath, kept.join("\n"));
@@ -118,8 +118,8 @@ function forgetNote(profileDir: string, note: MemoryNote): void {
 
 export function createMemoryTab(options: MemoryTabOptions): MemoryTab {
   const view = new SplitView();
-  const profileDir = autoMemoryProfileDir();
-  let notes = loadNotes(profileDir);
+  const chatDir = mainChatDir();
+  let notes = loadNotes(chatDir);
   const search = new Input({ prompt: "/ " });
   search.focused = true;
   let searching = false;
@@ -145,7 +145,7 @@ export function createMemoryTab(options: MemoryTabOptions): MemoryTab {
   };
 
   const reload = (): void => {
-    notes = loadNotes(profileDir);
+    notes = loadNotes(chatDir);
     selectNote(view.index);
   };
 
@@ -161,7 +161,7 @@ export function createMemoryTab(options: MemoryTabOptions): MemoryTab {
     }
     let problem = "";
     try {
-      forgetNote(profileDir, note);
+      forgetNote(chatDir, note);
     } catch (error) {
       problem = errorMessage(error);
     }
@@ -253,7 +253,7 @@ export function createMemoryTab(options: MemoryTabOptions): MemoryTab {
     id: "memory",
     label: "◈ memory",
     reveal(path) {
-      notes = loadNotes(profileDir);
+      notes = loadNotes(chatDir);
       clearSearch();
       const index = notes.findIndex((note) => note.path === path);
       if (index === -1) return;

@@ -101,9 +101,9 @@ function createStubUiContext(
   };
 }
 
-function seedOptChatProfile(
+function seedChat(
   memoryHome: string,
-  profileName: string,
+  chatName: string,
   entries: readonly {
     readonly i: number;
     readonly kind: string;
@@ -116,10 +116,10 @@ function seedOptChatProfile(
     readonly appendTornLine?: boolean;
   } = {},
 ): string {
-  const profileDir = resolve(memoryHome, "profiles", profileName);
-  mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+  const chatDir = resolve(memoryHome, "profiles", chatName);
+  mkdirSync(chatDir, { recursive: true, mode: 0o700 });
   writeFileSync(
-    join(profileDir, "config.json"),
+    join(chatDir, "config.json"),
     JSON.stringify(
       {
         compactor: { provider: "anthropic", model: "test-model", thinking: "low" },
@@ -130,15 +130,15 @@ function seedOptChatProfile(
     ),
   );
   writeFileSync(
-    join(profileDir, "AGENTS.md"),
-    options.agentsMd ?? `# ${profileName}\n\nKeep responses concise.\n`,
+    join(chatDir, "AGENTS.md"),
+    options.agentsMd ?? `# ${chatName}\n\nKeep responses concise.\n`,
   );
 
-  let dataDir = profileDir;
+  let dataDir = chatDir;
   if (options.useActiveMemoryPointer === true) {
     const genRel = "memories/077b2980-2d18-4157-9b0f-8585f7a84804";
-    dataDir = join(profileDir, genRel);
-    writeFileSync(join(profileDir, "active-memory.json"), JSON.stringify(genRel));
+    dataDir = join(chatDir, genRel);
+    writeFileSync(join(chatDir, "active-memory.json"), JSON.stringify(genRel));
   }
 
   const mainDir = join(dataDir, "main");
@@ -150,23 +150,21 @@ function seedOptChatProfile(
   writeFileSync(join(mainDir, "2026-12-24.jsonl"), jsonl);
   const treeJsonl = `${entries.map((entry) => JSON.stringify({ l: 0, i: entry.i, text: `${entry.kind}: ${entry.text}` })).join("\n")}\n`;
   writeFileSync(join(treeDir, "2026-12-24.jsonl"), treeJsonl);
-  return profileDir;
+  return chatDir;
 }
 
 async function runOptChatPromptProbe(options: {
   readonly memoryHome: string;
   readonly agentDir: string;
   readonly cwd: string;
-  readonly profileName: string;
+  readonly chatName: string;
 }) {
   const prevEnv = {
     PI_CODING_AGENT_DIR: process.env["PI_CODING_AGENT_DIR"],
-    YPI_OPTCHAT_PROFILE: process.env["YPI_OPTCHAT_PROFILE"],
     YPI_DREAM: process.env["YPI_DREAM"],
     OPTCHAT_HOME: process.env["OPTCHAT_HOME"],
   };
   process.env["PI_CODING_AGENT_DIR"] = options.agentDir;
-  process.env["YPI_OPTCHAT_PROFILE"] = options.profileName;
   process.env["YPI_DREAM"] = "0";
   process.env["OPTCHAT_HOME"] = options.memoryHome;
 
@@ -177,12 +175,11 @@ async function runOptChatPromptProbe(options: {
       JSON.stringify({
         enabled: true,
         memoryHome: options.memoryHome,
-        profile: options.profileName,
         dream: { enabled: false },
       }),
     );
 
-    const sessionsDir = join(options.agentDir, "sessions", options.profileName);
+    const sessionsDir = join(options.agentDir, "sessions", options.chatName);
     mkdirSync(sessionsDir, { recursive: true });
     const sessionManager = SessionManager.create(options.cwd, sessionsDir);
     const eventBus = createEventBus();
@@ -193,6 +190,7 @@ async function runOptChatPromptProbe(options: {
       eventBus,
     );
     assert.deepEqual(loaded.errors, []);
+    loaded.runtime.flagValues.set("chat", options.chatName);
 
     const modelRuntime = await ModelRuntime.create({
       refreshOnCreate: false,
@@ -303,7 +301,7 @@ async function runOptChatPromptProbe(options: {
   }
 }
 
-void test("Auto Memory injects only for main profile, stays prompt-cache stable, reloads MEMORY.md, and enforces 200-line/25KB truncation", async () => {
+void test("Auto Memory injects only for the main chat, stays prompt-cache stable, reloads MEMORY.md, and enforces 200-line/25KB truncation", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ypi-automem-e2e-"));
   const memoryHome = join(dir, "optchat");
   const agentDir = join(dir, "agent");
@@ -312,7 +310,7 @@ void test("Auto Memory injects only for main profile, stays prompt-cache stable,
   mkdirSync(cwd, { recursive: true });
 
   try {
-    const mainProfileDir = seedOptChatProfile(memoryHome, "main", [
+    const mainProfileDir = seedChat(memoryHome, "main", [
       {
         i: 0,
         kind: "user",
@@ -324,13 +322,13 @@ void test("Auto Memory injects only for main profile, stays prompt-cache stable,
       memoryHome,
       agentDir,
       cwd,
-      profileName: "main",
+      chatName: "main",
     });
 
     try {
       const turn1 = await mainProbe.fireBeforeAgentStart();
       const autoMem1 = turn1.sections["auto_memory"];
-      assert.ok(autoMem1 !== undefined, "expected auto_memory section for main profile");
+      assert.ok(autoMem1 !== undefined, "expected auto_memory section for the main chat");
       assert.ok(autoMem1.includes("## Auto Memory"));
       assert.ok(autoMem1.includes(memoryDirPath(mainProfileDir)));
       assert.ok(autoMem1.includes("Your MEMORY.md is currently empty."));
@@ -371,14 +369,14 @@ void test("Auto Memory injects only for main profile, stays prompt-cache stable,
       await mainProbe.shutdown();
     }
 
-    const workProfileDir = seedOptChatProfile(memoryHome, "work", [
+    const workProfileDir = seedChat(memoryHome, "work", [
       { i: 0, kind: "user", text: "unrelated work session", date: "2026-12-24T10:00:00.000Z" },
     ]);
     const workProbe = await runOptChatPromptProbe({
       memoryHome,
       agentDir,
       cwd,
-      profileName: "work",
+      chatName: "work",
     });
 
     try {
@@ -400,7 +398,7 @@ void test("Dreamer tools enforce strict staging boundaries, symlink isolation, a
   writeFileSync(outsideFile, "do not touch\n");
 
   try {
-    const profileDir = seedOptChatProfile(
+    const chatDir = seedChat(
       memoryHome,
       "main",
       [
@@ -410,10 +408,10 @@ void test("Dreamer tools enforce strict staging boundaries, symlink isolation, a
       { useActiveMemoryPointer: true, appendTornLine: true },
     );
 
-    const snapshot = await openReadOnlyOptChatMemory(profileDir);
+    const snapshot = await openReadOnlyOptChatMemory(chatDir);
     assert.equal(snapshot.messageCount, 2);
     assert.equal(snapshot.lastMessageId, 1);
-    assert.equal(existsSync(join(profileDir, "lock.sock")), false);
+    assert.equal(existsSync(join(chatDir, "lock.sock")), false);
 
     const stagingRoot = join(dir, "staging-run");
     const stagingMemory = join(stagingRoot, "memory");
@@ -503,7 +501,7 @@ void test("Nightly dream consolidates 7-day window, handles 3-way merges vs conf
   mkdirSync(agentDir, { recursive: true });
 
   try {
-    const profileDir = seedOptChatProfile(
+    const chatDir = seedChat(
       memoryHome,
       "main",
       [
@@ -523,10 +521,10 @@ void test("Nightly dream consolidates 7-day window, handles 3-way merges vs conf
 
     const nonMainSkip = await runDream({
       memoryHome,
-      profileName: "work",
+      chatName: "work",
       agentDir,
     });
-    assert.deepEqual(nonMainSkip, { status: "skipped", reason: "not_main_profile" });
+    assert.deepEqual(nonMainSkip, { status: "skipped", reason: "not_main_chat" });
 
     const day1Morning = new Date(2026, 11, 24, 3, 5, 0);
     assert.equal(dueDreamSlotDate(day1Morning), "2026-12-24");
@@ -537,7 +535,7 @@ void test("Nightly dream consolidates 7-day window, handles 3-way merges vs conf
     let capturedPrompt = "";
     const firstResult = await runDream({
       memoryHome,
-      profileName: "main",
+      chatName: "main",
       agentDir,
       checkSchedule: true,
       now: day1Morning,
@@ -571,13 +569,13 @@ void test("Nightly dream consolidates 7-day window, handles 3-way merges vs conf
     assert.equal(firstResult.state.lastDreamDate, "2026-12-24");
     assert.equal(firstResult.state.lastMessageId, 2);
     assert.equal(firstResult.merge.agentsMdStatus, "updated");
-    assert.ok(existsSync(join(profileDir, "memory", "feedback_verify.md")));
-    assert.ok(readFileSync(join(profileDir, "AGENTS.md"), "utf8").includes("Never use em dashes."));
+    assert.ok(existsSync(join(chatDir, "memory", "feedback_verify.md")));
+    assert.ok(readFileSync(join(chatDir, "AGENTS.md"), "utf8").includes("Never use em dashes."));
     assert.ok(existsSync(firstResult.logPath));
 
     const sameDaySkip = await runDream({
       memoryHome,
-      profileName: "main",
+      chatName: "main",
       agentDir,
       checkSchedule: true,
       now: new Date(2026, 11, 24, 9, 0, 0),
@@ -587,7 +585,7 @@ void test("Nightly dream consolidates 7-day window, handles 3-way merges vs conf
 
     const nextDayNoNew = await runDream({
       memoryHome,
-      profileName: "main",
+      chatName: "main",
       agentDir,
       checkSchedule: true,
       now: new Date(2026, 11, 25, 3, 0, 0),
@@ -596,13 +594,13 @@ void test("Nightly dream consolidates 7-day window, handles 3-way merges vs conf
     assert.deepEqual(nextDayNoNew, { status: "skipped", reason: "no_new_messages" });
 
     writeFileSync(
-      join(profileDir, "main", "2026-12-25.jsonl"),
+      join(chatDir, "main", "2026-12-25.jsonl"),
       `${JSON.stringify({ i: 3, kind: "user", text: "new message on Dec 25", date: "2026-12-25T01:00:00.000Z" })}\n`,
     );
 
     const failResult = await runDream({
       memoryHome,
-      profileName: "main",
+      chatName: "main",
       agentDir,
       checkSchedule: true,
       now: new Date(2026, 11, 25, 3, 0, 0),
@@ -612,20 +610,20 @@ void test("Nightly dream consolidates 7-day window, handles 3-way merges vs conf
       },
     });
     assert.equal(failResult.status, "failed");
-    assert.equal(existsSync(join(profileDir, "memory", "should_not_land.md")), false);
-    assert.equal(loadDreamState(profileDir).lastDreamDate, "2026-12-24");
-    assert.equal(loadDreamState(profileDir).lastMessageId, 2);
-    assert.equal(loadDreamState(profileDir).consecutiveFailures, 1);
+    assert.equal(existsSync(join(chatDir, "memory", "should_not_land.md")), false);
+    assert.equal(loadDreamState(chatDir).lastDreamDate, "2026-12-24");
+    assert.equal(loadDreamState(chatDir).lastMessageId, 2);
+    assert.equal(loadDreamState(chatDir).consecutiveFailures, 1);
 
     const conflictResult = await runDream({
       memoryHome,
-      profileName: "main",
+      chatName: "main",
       agentDir,
       checkSchedule: true,
       now: new Date(2026, 11, 25, 3, 10, 0),
       execute: (input) => {
         writeFileSync(
-          join(profileDir, "AGENTS.md"),
+          join(chatDir, "AGENTS.md"),
           "# main\n\n## Style\n- Keep replies short.\n- Never use em dashes.\n\n## Notes\n- Existing note.\n- Live user note added during dream.\n",
         );
         writeFileSync(
@@ -634,7 +632,7 @@ void test("Nightly dream consolidates 7-day window, handles 3-way merges vs conf
         );
 
         writeFileSync(
-          join(profileDir, "memory", "feedback_verify.md"),
+          join(chatDir, "memory", "feedback_verify.md"),
           "---\nname: Verify on disk\ndescription: Always verify facts against disk\ntype: feedback\n---\n\nLIVE USER EDIT WINS.\n",
         );
         writeFileSync(
@@ -652,13 +650,13 @@ void test("Nightly dream consolidates 7-day window, handles 3-way merges vs conf
 
     assert.equal(conflictResult.status, "ok");
     assert.equal(conflictResult.merge.agentsMdStatus, "merged");
-    const mergedAgents = readFileSync(join(profileDir, "AGENTS.md"), "utf8");
+    const mergedAgents = readFileSync(join(chatDir, "AGENTS.md"), "utf8");
     assert.ok(mergedAgents.includes("Keep replies super concise."));
     assert.ok(mergedAgents.includes("Live user note added during dream."));
 
     assert.deepEqual(conflictResult.merge.deferred, ["memory/feedback_verify.md"]);
     assert.ok(
-      readFileSync(join(profileDir, "memory", "feedback_verify.md"), "utf8").includes(
+      readFileSync(join(chatDir, "memory", "feedback_verify.md"), "utf8").includes(
         "LIVE USER EDIT WINS.",
       ),
       "conflicting dream edit must NEVER overwrite a concurrent live user edit",
@@ -669,12 +667,12 @@ void test("Nightly dream consolidates 7-day window, handles 3-way merges vs conf
       "when a file is deferred, lastMessageId stays at previous cursor for next dream reconciliation",
     );
 
-    const activeLock = acquireDreamLock(profileDir, "live-lock");
+    const activeLock = acquireDreamLock(chatDir, "live-lock");
     assert.ok(activeLock !== undefined);
     try {
       const busySkip = await runDream({
         memoryHome,
-        profileName: "main",
+        chatName: "main",
         agentDir,
         force: true,
         execute: () => Promise.reject(new Error("should not execute while locked")),
@@ -686,7 +684,7 @@ void test("Nightly dream consolidates 7-day window, handles 3-way merges vs conf
 
     const staleStartedAt = new Date(Date.now() - STALE_LOCK_MS - 60_000).toISOString();
     writeFileSync(
-      dreamLockPath(profileDir),
+      dreamLockPath(chatDir),
       JSON.stringify({
         pid: 999_999_999,
         startedAt: staleStartedAt,
@@ -695,7 +693,7 @@ void test("Nightly dream consolidates 7-day window, handles 3-way merges vs conf
     );
     const recovered = await runDream({
       memoryHome,
-      profileName: "main",
+      chatName: "main",
       agentDir,
       force: true,
       now: new Date(2026, 11, 26, 3, 0, 0),
@@ -708,8 +706,8 @@ void test("Nightly dream consolidates 7-day window, handles 3-way merges vs conf
     });
     assert.equal(recovered.status, "ok");
     assert.equal(recovered.state.lastMessageId, 3);
-    assert.equal(existsSync(dreamLockPath(profileDir)), false);
-    assert.ok(existsSync(dreamRunsDirPath(profileDir)));
+    assert.equal(existsSync(dreamLockPath(chatDir)), false);
+    assert.ok(existsSync(dreamRunsDirPath(chatDir)));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -722,7 +720,7 @@ void test("ypi dream CLI and macOS LaunchAgent plist generation work end-to-end"
   mkdirSync(agentDir, { recursive: true });
 
   try {
-    const profileDir = seedOptChatProfile(memoryHome, "main", [
+    const chatDir = seedChat(memoryHome, "main", [
       { i: 0, kind: "user", text: "cli status test", date: "2026-12-24T05:00:00.000Z" },
     ]);
 
@@ -744,13 +742,13 @@ void test("ypi dream CLI and macOS LaunchAgent plist generation work end-to-end"
       env,
     });
     assert.equal(status.status, 0);
-    assert.ok(status.stdout.includes(`Profile: main (${profileDir})`));
+    assert.ok(status.stdout.includes(`Chat: main (${chatDir})`));
     assert.ok(status.stdout.includes("Last dream date: never"));
 
     const plist = buildLaunchAgentPlist({
       nodeBin: "/usr/local/bin/node",
       ypiBin: "/Users/test/ypi/src/bin.ts",
-      profileDir,
+      chatDir,
       hour: 3,
       minute: 0,
       env: { HOME: "/Users/test", PATH: "/usr/local/bin:/usr/bin:/bin" },

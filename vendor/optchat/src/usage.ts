@@ -7,7 +7,7 @@ import { record } from './cache.ts';
 import { appendJson } from './store.ts';
 
 export type UsageRole = 'main' | 'subagent' | 'compactor' | 'import';
-export const ranges = ['This session', 'Last hour', 'Today', 'Last 7 days', 'All time'] as const;
+export const ranges = ['This chat', 'Last hour', 'Today', 'Last 7 days', 'All time'] as const;
 export type UsageRange = typeof ranges[number];
 export interface UsageEntry {
   id?: string; date: string; role: UsageRole; model: string; provider?: string;
@@ -33,7 +33,7 @@ export function addUsage(total: Usage, usage: Usage) {
   for (const key of ['input', 'output', 'cacheRead', 'cacheWrite', 'total'] as const) total.cost[key] += usage.cost[key];
 }
 
-/** One profile's ledger. Stable message IDs make resume/backfill idempotent. */
+/** One chat's ledger. Stable message IDs make resume/backfill idempotent. */
 export class UsageLedger {
   readonly entries: UsageEntry[] = [];
   private invalid = 0;
@@ -86,7 +86,7 @@ export class UsageLedger {
   select(range: UsageRange, session: string, now = Date.now()) {
     const today = new Date(now); today.setHours(0, 0, 0, 0);
     const since = range === 'Last hour' ? now - 3600_000 : range === 'Today' ? today.getTime() : range === 'Last 7 days' ? now - 7 * 86400_000 : 0;
-    return this.entries.filter(e => range === 'This session' ? e.session === session : range === 'All time' || (Date.parse(e.date) >= since && Date.parse(e.date) <= now));
+    return this.entries.filter(e => range === 'This chat' ? e.session === session : range === 'All time' || (Date.parse(e.date) >= since && Date.parse(e.date) <= now));
   }
 }
 

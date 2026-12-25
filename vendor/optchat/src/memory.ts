@@ -163,7 +163,7 @@ export class Memory {
     }
     for (const node of this.tree.values()) this.queueParent(node);
     for (let i = 0; i < this.root.length; i++) if (!this.node({ l: 0, i })) this.unbuilt.add(i);
-    // Refolding the log gives different views than the live ones, and every cache entry would miss, so the views are saved.
+    // Compacting the log again gives different views than the live ones, and every cache entry would miss, so the views are saved.
     const loaded = this.load(saved.view);
     for (let i = loaded; i < this.root.length; i++) { this.push(i); this.fit(i + 1); }
     this.fit(); this.save(); this.schedule();
@@ -202,7 +202,7 @@ export class Memory {
     if (!chat) { this.warn('Rebuilt the memory view: the saved one does not match the log.'); return 0; }
     for (const part of chat.parts) this.chat.push(part);
     this.chat.merging = chat.merging;
-    // An older view.json has only the chat's view: the compactions' is refolded from it, a cold prefix once.
+    // An older view.json has only the chat's view: the compactions' is rebuilt from it, a cold prefix once.
     const compaction = object(saved) ? this.tiling(saved.compaction) : undefined;
     if (compaction?.covered === chat.covered) { for (const part of compaction.parts) this.compaction.push(part); this.compaction.merging = compaction.merging; }
     else { for (const part of chat.parts) this.compaction.push(part); this.compaction.fit(chat.covered, true); }

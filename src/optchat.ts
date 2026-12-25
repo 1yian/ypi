@@ -1,11 +1,19 @@
 import { createInbox } from "./inbox.ts";
-import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { constants, cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { isAutoMemoryProfile, renderAutoMemoryForProfile } from "./auto-memory.ts";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  SessionStartEvent,
+} from "@earendil-works/pi-coding-agent";
+import { z } from "zod";
+import { isMainChat, renderAutoMemory } from "./auto-memory.ts";
 import {
+  CHAT_BINDING,
+  ChatNameSchema,
+  chatPath,
   loadOptChatConfig,
-  sessionProfileName,
+  unnamedChatName,
   type ResolvedDreamConfig,
   type ResolvedOptChatConfig,
 } from "./config.ts";
@@ -16,16 +24,24 @@ import {
   readActiveDreamLock,
 } from "./dream-store.ts";
 import { spawnDreamWorker } from "./dream-worker.ts";
-import { AUTO_MEMORY_PROFILE } from "./memory-prompts.ts";
+import { MAIN_CHAT } from "./memory-prompts.ts";
 import { leaveThresholdToOptChat } from "./pi-compaction.ts";
 
+const BindingSchema = z.object({ name: ChatNameSchema, session: z.string().optional() });
+type Binding = z.infer<typeof BindingSchema>;
+
+interface OpenedChat {
+  readonly name: string;
+  readonly copied: boolean;
+}
+
 interface OptChatCapabilities {
-  readonly connectedWindows?: boolean;
+  readonly resolveChat: (event: SessionStartEvent, ctx: ExtensionContext) => OpenedChat;
   readonly subagents?: boolean;
   readonly viewBudget?: number;
   readonly transientCustomTypes?: readonly string[];
-  readonly foldTokens?: number;
-  readonly foldAfterIdle?: (model: ExtensionContext["model"]) => number | undefined;
+  readonly compactTokens?: number;
+  readonly compactAfterIdle?: (model: ExtensionContext["model"]) => number | undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -45,51 +61,46 @@ function callExport(mod: unknown, name: string, source: string, args: unknown[])
   return Reflect.apply(fn, undefined, args);
 }
 
-function findBoundProfile(ctx: ExtensionContext): string | undefined {
-  const entries = ctx.sessionManager.getEntries();
-  for (let i = entries.length - 1; i >= 0; i -= 1) {
-    const entry = entries[i];
-    if (entry?.type === "custom" && entry.customType === "optchat.profile") {
-      const data: unknown = entry.data;
-      if (isRecord(data) && typeof data["name"] === "string" && data["name"].length > 0) {
-        return data["name"];
-      }
-    }
-  }
-  return undefined;
+function findBinding(ctx: ExtensionContext): Binding | undefined {
+  const entry = ctx.sessionManager
+    .getEntries()
+    .findLast((item) => item.type === "custom" && item.customType === CHAT_BINDING);
+  return entry?.type === "custom" ? BindingSchema.safeParse(entry.data).data : undefined;
 }
 
-function cloneProfileMemory(sourceDir: string, targetDir: string): void {
+const COPIED_WITH_A_CHAT = [
+  "main",
+  "tree",
+  "images",
+  "view.json",
+  "memories",
+  "active-memory.json",
+  "config.json",
+  "AGENTS.md",
+];
+
+function copyMemory(sourceDir: string, targetDir: string): void {
   if (!existsSync(sourceDir)) return;
   mkdirSync(targetDir, { recursive: true, mode: 0o700 });
-  for (const name of ["main", "tree", "images", "view.json", "config.json", "AGENTS.md"]) {
+  for (const name of COPIED_WITH_A_CHAT) {
     const from = resolve(sourceDir, name);
-    const to = resolve(targetDir, name);
     if (!existsSync(from)) continue;
-    cpSync(from, to, { recursive: true, force: true });
+    cpSync(from, resolve(targetDir, name), { recursive: true, mode: constants.COPYFILE_FICLONE });
   }
 }
 
-function ensureProfileDir(
-  profilesRaw: unknown,
-  profilesUrl: string,
-  memoryHome: string,
-  profile: string,
-): string {
-  const dir = resolve(memoryHome, "profiles", profile);
+function ensureChatDir(chatsRaw: unknown, chatsUrl: string, dir: string, name: string): void {
   if (!existsSync(dir)) {
-    callExport(profilesRaw, "createProfile", profilesUrl, [profile]);
-    return dir;
+    callExport(chatsRaw, "createChat", chatsUrl, [name]);
+    return;
   }
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (!existsSync(resolve(dir, "config.json"))) {
-    const defaults: unknown = isRecord(profilesRaw) ? Reflect.get(profilesRaw, "defaults") : {};
-    callExport(profilesRaw, "saveConfig", profilesUrl, [dir, isRecord(defaults) ? defaults : {}]);
+    const defaults: unknown = isRecord(chatsRaw) ? Reflect.get(chatsRaw, "defaults") : {};
+    callExport(chatsRaw, "saveConfig", chatsUrl, [dir, isRecord(defaults) ? defaults : {}]);
   }
   if (!existsSync(resolve(dir, "AGENTS.md"))) {
-    writeFileSync(resolve(dir, "AGENTS.md"), `# ${profile}\n`);
+    writeFileSync(resolve(dir, "AGENTS.md"), `# ${name}\n`);
   }
-  return dir;
 }
 
 function resolveCompactor(
@@ -122,57 +133,9 @@ function resolveCompactor(
   return undefined;
 }
 
-interface ProfileSelection {
-  readonly profileName: string;
-  readonly isPerSessionFork: boolean;
-  readonly isEphemeral: boolean;
-}
-
-function readFlagProfile(pi: ExtensionAPI): string | undefined {
-  const rawFlag = pi.getFlag("optchat-profile");
-  if (typeof rawFlag !== "string") return undefined;
-  const trimmed = rawFlag.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
-function resolveSessionProfile(
-  ctx: ExtensionContext,
-  reason: string,
-  bound: string | undefined,
-  flagProfile: string | undefined,
-  configuredProfile: string | undefined,
-): ProfileSelection | undefined {
-  if (bound !== undefined && flagProfile !== undefined && flagProfile !== bound) {
-    return undefined;
-  }
-  const isEphemeralSession = ctx.sessionManager.getSessionFile() === undefined;
-  const isPerSessionFork =
-    reason === "fork" && configuredProfile === undefined && flagProfile === undefined;
-  if (isPerSessionFork) {
-    return {
-      profileName: sessionProfileName(ctx.sessionManager.getSessionId()),
-      isPerSessionFork: true,
-      isEphemeral: isEphemeralSession,
-    };
-  }
-  if (bound !== undefined) {
-    return { profileName: bound, isPerSessionFork: false, isEphemeral: false };
-  }
-  if (flagProfile !== undefined) {
-    return { profileName: flagProfile, isPerSessionFork: false, isEphemeral: false };
-  }
-  if (isEphemeralSession) {
-    return {
-      profileName: sessionProfileName(ctx.sessionManager.getSessionId()),
-      isPerSessionFork: false,
-      isEphemeral: true,
-    };
-  }
-  return {
-    profileName: configuredProfile ?? sessionProfileName(ctx.sessionManager.getSessionId()),
-    isPerSessionFork: false,
-    isEphemeral: false,
-  };
+function readChatFlag(pi: ExtensionAPI): string | undefined {
+  const flag = pi.getFlag("chat");
+  return flag === undefined ? undefined : ChatNameSchema.parse(flag);
 }
 
 function createDreamScheduler(memoryHome: string, dreamConfig: ResolvedDreamConfig) {
@@ -185,29 +148,29 @@ function createDreamScheduler(memoryHome: string, dreamConfig: ResolvedDreamConf
     }
   };
 
-  const triggerIfDue = (profileDir: string): void => {
+  const triggerIfDue = (chatDir: string): void => {
     const now = new Date();
-    const state = loadDreamState(profileDir);
+    const state = loadDreamState(chatDir);
     if (!isDreamDue(state, now, dreamConfig.hour, dreamConfig.minute)) return;
-    if (readActiveDreamLock(profileDir, now) !== undefined) return;
+    if (readActiveDreamLock(chatDir, now) !== undefined) return;
     spawnDreamWorker(memoryHome, []);
   };
 
-  const armNext = (profileDir: string): void => {
+  const armNext = (chatDir: string): void => {
     stop();
     const delayMs = msUntilNextDream(new Date(), dreamConfig.hour, dreamConfig.minute);
     timer = setTimeout(() => {
       timer = undefined;
-      triggerIfDue(profileDir);
-      armNext(profileDir);
+      triggerIfDue(chatDir);
+      armNext(chatDir);
     }, delayMs);
     timer.unref();
   };
 
-  const start = (profileDir: string): void => {
+  const start = (chatDir: string): void => {
     if (!dreamConfig.enabled) return;
-    triggerIfDue(profileDir);
-    armNext(profileDir);
+    triggerIfDue(chatDir);
+    armNext(chatDir);
   };
 
   return { start, stop };
@@ -219,11 +182,12 @@ export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
 
   process.env["OPTCHAT_HOME"] = config.memoryHome;
   const optchatUrl = new URL("../vendor/optchat/src/index.ts", import.meta.url).href;
-  const profilesUrl = new URL("../vendor/optchat/src/profiles.ts", import.meta.url).href;
+  const chatsUrl = new URL("../vendor/optchat/src/chats.ts", import.meta.url).href;
   const optchatRaw: unknown = await import(optchatUrl);
-  const profilesRaw: unknown = await import(profilesUrl);
+  const chatsRaw: unknown = await import(chatsUrl);
 
-  let ephemeralProfileDir: string | undefined;
+  let openChat: string | undefined;
+  let unsavedChatDir: string | undefined;
   let optchatActive = false;
   const dreamScheduler = createDreamScheduler(config.memoryHome, config.dream);
   const inbox = createInbox(pi, config.memoryHome);
@@ -234,98 +198,81 @@ export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
     }
   });
 
-  pi.on("session_start", (event, ctx) => {
-    const bound = findBoundProfile(ctx);
-    const selection = resolveSessionProfile(
-      ctx,
-      event.reason,
-      bound,
-      readFlagProfile(pi),
-      config.profile,
-    );
-    if (selection === undefined) {
-      ephemeralProfileDir = undefined;
-      return;
-    }
-
-    const { profileName, isPerSessionFork, isEphemeral } = selection;
-    if (isPerSessionFork && bound !== undefined && bound !== profileName) {
-      const hasBranchMessages = ctx.sessionManager
-        .getBranch()
-        .some((entry) => entry.type === "message" || entry.type === "custom_message");
-      if (hasBranchMessages) {
-        cloneProfileMemory(
-          resolve(config.memoryHome, "profiles", bound),
-          resolve(config.memoryHome, "profiles", profileName),
-        );
-      }
-    }
-    const profileDir = ensureProfileDir(profilesRaw, profilesUrl, config.memoryHome, profileName);
-    ephemeralProfileDir = isEphemeral ? profileDir : undefined;
-
-    if (bound === undefined || profileName !== bound) {
-      pi.appendEntry("optchat.profile", { name: profileName });
-    }
-    const compactor = resolveCompactor(ctx, config);
-    if (compactor === undefined) return;
-    const loaded = callExport(profilesRaw, "loadConfig", profilesUrl, [profileDir]);
-    const previous = isRecord(loaded) ? loaded : {};
-    callExport(profilesRaw, "saveConfig", profilesUrl, [
-      profileDir,
-      {
-        ...previous,
-        compactor,
-      },
-    ]);
+  pi.registerFlag("chat", {
+    description: "Open this named chat where you left it, or create it",
+    type: "string",
   });
+
+  const resolveChat = (event: SessionStartEvent, ctx: ExtensionContext): OpenedChat => {
+    const session = ctx.sessionManager.getSessionId();
+    const own = unnamedChatName(session);
+    const bound = findBinding(ctx);
+    const copied =
+      event.reason === "fork" || (bound?.session !== undefined && bound.session !== session);
+    const asked = event.reason === "startup" ? readChatFlag(pi) : undefined;
+    const name = copied ? own : (bound?.name ?? asked ?? own);
+    if (asked !== undefined && asked !== name) {
+      throw new Error(`These messages belong to chat ${name}, not ${asked}.`);
+    }
+
+    const dir = chatPath(config.memoryHome, name);
+    if (copied && bound !== undefined) copyMemory(chatPath(config.memoryHome, bound.name), dir);
+    ensureChatDir(chatsRaw, chatsUrl, dir, name);
+    openChat = name;
+    const unsaved = ctx.sessionManager.getSessionFile() === undefined;
+    unsavedChatDir = unsaved && name === own ? dir : undefined;
+    if (bound?.session !== session) pi.appendEntry(CHAT_BINDING, { name, session });
+
+    const compactor = resolveCompactor(ctx, config);
+    if (compactor !== undefined) {
+      const saved = callExport(chatsRaw, "loadConfig", chatsUrl, [dir]);
+      const next = { ...(isRecord(saved) ? saved : {}), compactor };
+      callExport(chatsRaw, "saveConfig", chatsUrl, [dir, next]);
+    }
+    return { name, copied };
+  };
 
   leaveThresholdToOptChat(() => optchatActive);
 
   const transientCustomTypes = [...new Set([...config.transientCustomTypes, "ypi-continue"])];
   const capabilities: OptChatCapabilities = {
-    connectedWindows: false,
+    resolveChat,
     subagents: false,
     ...(config.viewBudget !== undefined ? { viewBudget: config.viewBudget } : {}),
-    ...(config.foldTokens !== undefined ? { foldTokens: config.foldTokens } : {}),
-    ...(config.foldOnCacheExpiry ? { foldAfterIdle: cacheLifetimeMs } : {}),
+    ...(config.compactTokens !== undefined ? { compactTokens: config.compactTokens } : {}),
+    ...(config.compactOnCacheExpiry ? { compactAfterIdle: cacheLifetimeMs } : {}),
     transientCustomTypes,
   };
   await Promise.resolve(callExport(optchatRaw, "default", optchatUrl, [pi, capabilities]));
 
+  const mainDir = chatPath(config.memoryHome, MAIN_CHAT);
+
   pi.on("session_start", (_event, ctx) => {
     dreamScheduler.stop();
     inbox.stop();
-    const activeProfile = findBoundProfile(ctx);
-    if (optchatActive && isAutoMemoryProfile(activeProfile)) {
-      const profileDir = resolve(config.memoryHome, "profiles", AUTO_MEMORY_PROFILE);
-      dreamScheduler.start(profileDir);
+    if (optchatActive && isMainChat(openChat)) {
+      dreamScheduler.start(mainDir);
       if (ctx.hasUI) inbox.start();
     }
   });
 
-  pi.on("before_agent_start", (event, ctx) => {
-    const activeProfile = findBoundProfile(ctx);
-    if (!optchatActive || !isAutoMemoryProfile(activeProfile)) {
-      delete event.systemPromptOptions.sections["auto_memory"];
-      return;
-    }
-    const profileDir = resolve(config.memoryHome, "profiles", AUTO_MEMORY_PROFILE);
-    const section = renderAutoMemoryForProfile(activeProfile, profileDir);
-    if (section !== undefined) {
-      event.systemPromptOptions.sections["auto_memory"] = section;
-    }
+  pi.on("before_agent_start", (event) => {
+    const section = optchatActive ? renderAutoMemory(openChat, mainDir) : undefined;
+    if (section === undefined) delete event.systemPromptOptions.sections["auto_memory"];
+    else event.systemPromptOptions.sections["auto_memory"] = section;
   });
 
   pi.on("session_shutdown", () => {
     dreamScheduler.stop();
     inbox.stop();
     optchatActive = false;
-    if (ephemeralProfileDir === undefined) return;
+    openChat = undefined;
+    if (unsavedChatDir === undefined) return;
     try {
-      rmSync(ephemeralProfileDir, { recursive: true, force: true });
+      rmSync(unsavedChatDir, { recursive: true, force: true });
     } catch {
       return;
     }
-    ephemeralProfileDir = undefined;
+    unsavedChatDir = undefined;
   });
 }

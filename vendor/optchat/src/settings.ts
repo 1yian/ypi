@@ -1,12 +1,12 @@
 import { NODE } from './memory.ts';
 
-/** Per-profile choices where OptChat departs from Victor's recipe. Each default is the recipe's behaviour unless noted. */
+/** Per-chat choices where OptChat departs from Victor's recipe. Each default is the recipe's behaviour unless noted. */
 export const SETTINGS = {
   subagentLevels: { kind: 'number', label: 'Subagent levels', default: 1, min: 1, unit: '',
     description: 'How many levels of subagents. 1: only the main agent starts subagents. 2: those subagents may start their own, and so on.',
     applies: 'Applies to subagents started or resumed after this.' },
   maxAgents: { kind: 'number', label: 'Max active agents', default: 8, min: 1, unit: '',
-    description: 'Subagents running at once in this profile, all levels together. It also caps how deep a chain can go.',
+    description: 'Subagents running at once in this chat, all levels together. It also caps how deep a chain can go.',
     applies: 'Applies to the next spawn.' },
   groupReports: { kind: 'toggle', label: 'Group subagent reports', default: false,
     description: 'Off: each subagent reports as soon as it finishes, as in Victor\'s recipe. On: the subagents started by one spawn report together, in one message once the last of them finishes.',
@@ -25,7 +25,7 @@ export const SETTINGS = {
     applies: 'Applies to the next summary.' },
   jobs: { kind: 'number', label: 'Summaries at once', default: 8, min: 1, max: 64, unit: '',
     description: 'Summaries built at once, by chat compaction and by an import. With N at once, a summary can see up to N−1 lines not summarized yet before it, so higher is faster but a little less accurate (at 8 that costs about 0.8 points per summary, #108). Higher also hits your provider\'s rate limits harder; the compactor retries what is refused. If your provider caps parallel requests, set it below that cap so the main turn has room.',
-    applies: 'Applies to the next import, and to chat once the profile opens again (e.g. after /reload).' },
+    applies: 'Applies to the next import, and to chat once the chat opens again (e.g. after /reload).' },
   refreshAt: { kind: 'percent', label: 'Turn refresh threshold', default: 0.3, min: 0, max: 0.9,
     description: 'Once the current turn\'s messages pass this share of the model\'s context window, they move into memory and the turn goes on with a fresh window: the rebuilt view, the task word for word, and its last tool call and result. 0%: off, as in Victor\'s recipe, and a long turn can run out of window. OPTCHAT_REFRESH_AT (a fraction, e.g. 0.3; 0 is off) overrides it. Subagents use Pi\'s own compaction at about the same point.',
     applies: 'Applies from the next call, and to subagents started or resumed after this.' },

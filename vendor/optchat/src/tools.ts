@@ -16,7 +16,7 @@ export function searchPage(memory: Memory, text: string, before?: number) {
     // Cut the original text, whose match may span lines, and flatten only the cut.
     const at = Math.max(0, entry.text.toLowerCase().indexOf(needle) - SNIPPET / 4);
     const snippet = flat(entry.text.slice(at, at + SNIPPET).replace(/^[\udc00-\udfff]|[\ud800-\udbff]$/g, ''));
-    // The live view, which may have folded since the turn's snapshot: its lines are built, so zoom always opens them.
+    // The live view, which may have compacted since the turn's snapshot: its lines are built, so zoom always opens them.
     const line = memory.covering(entry.i); // Named only when the hit is inside a summary line.
     return `${entry.i}${line?.l ? ` (in ${start(line)}+${2 ** line.l})` : ''} · ${new Date(entry.date).toString().slice(0, 21)} · ${entry.kind}: ${at ? '…' : ''}${snippet}${at + SNIPPET < entry.text.length ? '…' : ''}`;
   });

@@ -18,7 +18,7 @@ const id = args[args.indexOf("--session-id") + 1];
 const task = args.at(-1);
 if (task === "crash") process.exit(3);
 const dir = process.env.PI_CODING_AGENT_SESSION_DIR;
-if (process.env.YPI_OPTCHAT_PROFILE === "main") process.exit(4);
+if (args.includes("--chat")) process.exit(4);
 mkdirSync(dir, { recursive: true });
 const say = (role, text) => JSON.stringify({ type: "message", message: { role, content: [{ type: "text", text }] } });
 writeFileSync(join(dir, "2026_" + id + ".jsonl"), [JSON.stringify({ type: "session", version: 3, id, timestamp: new Date().toISOString(), cwd: process.cwd() }), say("user", task), say("assistant", "early note"), say("assistant", "answer to: " + task)].join("\\n") + "\\n");
@@ -53,7 +53,7 @@ function setUp() {
     YPI_PI_BIN: join(bin, "pi"),
     PI_CODING_AGENT_DIR: join(dir, "agent"),
     PI_CODING_AGENT_SESSION_DIR: join(dir, "kept sessions"),
-    YPI_OPTCHAT_PROFILE: "main",
+    YPI_CHAT: "main",
     FAKE_HERDR_DIR: dir,
     HERDR_ENV: "",
     HERDR_WORKSPACE_ID: "w1",

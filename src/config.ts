@@ -11,7 +11,7 @@ const DEFAULT_DREAM_MINUTE = 0;
 const DEFAULT_DREAM_MAX_TURNS = 25;
 const DEFAULT_DREAM_TIMEOUT_MS = 600_000;
 
-const ProfileNameSchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/u);
+export const ChatNameSchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/u);
 const ThinkingLevelSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
 const DreamConfigSchema = z.object({
@@ -28,17 +28,38 @@ const DreamConfigSchema = z.object({
 const OptChatConfigSchema = z.object({
   enabled: z.boolean().default(true),
   memoryHome: z.string().min(1).optional(),
-  profile: ProfileNameSchema.optional(),
+  chat: ChatNameSchema.optional(),
   compactorProvider: z.string().min(1).optional(),
   compactorModel: z.string().min(1).optional(),
   thinking: ThinkingLevelSchema.default("low"),
-  mode: z.enum(["fold", "tree"]).default("fold"),
-  foldTokens: z.number().int().positive().optional(),
-  foldOnCacheExpiry: z.boolean().default(true),
+  mode: z.enum(["compact", "tree"]).default("compact"),
+  compactTokens: z.number().int().positive().optional(),
+  compactOnCacheExpiry: z.boolean().default(true),
   viewBudget: z.number().int().positive().optional(),
   transientCustomTypes: z.array(z.string().min(1)).default([]),
   dream: DreamConfigSchema.optional(),
 });
+
+const FORMER_KEYS = {
+  profile: "chat",
+  foldTokens: "compactTokens",
+  foldOnCacheExpiry: "compactOnCacheExpiry",
+};
+
+function readFormerNames(raw: unknown, configPath: string): unknown {
+  const parsed = z.record(z.string(), z.unknown()).safeParse(raw);
+  if (!parsed.success) return raw;
+  const config = parsed.data;
+  for (const [former, current] of Object.entries(FORMER_KEYS)) {
+    if (!(former in config)) continue;
+    if (current in config) {
+      throw new Error(`${configPath} sets both "${former}" and "${current}". Keep "${current}".`);
+    }
+    config[current] = config[former];
+  }
+  if (config["mode"] === "fold") config["mode"] = "compact";
+  return config;
+}
 
 type OptChatConfig = z.infer<typeof OptChatConfigSchema>;
 
@@ -56,18 +77,24 @@ export interface ResolvedDreamConfig {
 export interface ResolvedOptChatConfig {
   readonly configPath: string | undefined;
   readonly memoryHome: string;
-  readonly profile: string | undefined;
+  readonly chat: string | undefined;
   readonly compactorProvider: string;
   readonly compactorModel: string;
   readonly thinking: OptChatConfig["thinking"];
-  readonly foldTokens: number | undefined;
-  readonly foldOnCacheExpiry: boolean;
+  readonly compactTokens: number | undefined;
+  readonly compactOnCacheExpiry: boolean;
   readonly viewBudget: number | undefined;
   readonly transientCustomTypes: readonly string[];
   readonly dream: ResolvedDreamConfig;
 }
 
-export function sessionProfileName(sessionId: string): string {
+export const CHAT_BINDING = "optchat.profile";
+
+export function chatPath(memoryHome: string, name: string): string {
+  return resolve(memoryHome, "profiles", name);
+}
+
+export function unnamedChatName(sessionId: string): string {
   const cleaned = sessionId.toLowerCase().replaceAll(/[^a-z0-9_-]/gu, "");
   const suffix = cleaned.length > 0 ? cleaned.slice(0, 20) : Date.now().toString(36);
   return `s-${suffix}`;
@@ -150,10 +177,10 @@ function findOptChatConfigPath(
   );
 }
 
-function resolveProfileFromEnv(env: NodeJS.ProcessEnv): string | undefined {
-  const raw = env["YPI_OPTCHAT_PROFILE"]?.trim();
+function resolveChatFromEnv(env: NodeJS.ProcessEnv): string | undefined {
+  const raw = (env["YPI_CHAT"] ?? env["YPI_OPTCHAT_PROFILE"])?.trim();
   if (raw === undefined || raw.length === 0) return undefined;
-  return ProfileNameSchema.parse(raw);
+  return ChatNameSchema.parse(raw);
 }
 
 export function loadOptChatConfig(
@@ -166,18 +193,18 @@ export function loadOptChatConfig(
   const agentDir = resolveAgentDir(env);
   const defaultMemoryHome = join(agentDir, "ypi", "optchat");
   const configPath = explicitPath ?? findOptChatConfigPath(cwd, env);
-  const envProfile = resolveProfileFromEnv(env);
+  const envChat = resolveChatFromEnv(env);
 
   if (configPath === undefined || !existsSync(configPath)) {
     return {
       configPath: undefined,
       memoryHome: defaultMemoryHome,
-      profile: envProfile,
+      chat: envChat,
       compactorProvider: DEFAULT_COMPACTOR_PROVIDER,
       compactorModel: DEFAULT_COMPACTOR_MODEL,
       thinking: "low",
-      foldTokens: MODEL_CONTEXT_LIMIT,
-      foldOnCacheExpiry: true,
+      compactTokens: MODEL_CONTEXT_LIMIT,
+      compactOnCacheExpiry: true,
       viewBudget: undefined,
       transientCustomTypes: [],
       dream: resolveDreamConfig(undefined, env),
@@ -185,7 +212,7 @@ export function loadOptChatConfig(
   }
 
   const raw: unknown = JSON.parse(readFileSync(configPath, "utf8"));
-  const parsed = OptChatConfigSchema.parse(raw);
+  const parsed = OptChatConfigSchema.parse(readFormerNames(raw, configPath));
   if (!parsed.enabled) return undefined;
 
   const baseDir = dirname(configPath);
@@ -195,12 +222,13 @@ export function loadOptChatConfig(
   return {
     configPath,
     memoryHome,
-    profile: envProfile ?? parsed.profile,
+    chat: envChat ?? parsed.chat,
     compactorProvider: parsed.compactorProvider ?? DEFAULT_COMPACTOR_PROVIDER,
     compactorModel: parsed.compactorModel ?? DEFAULT_COMPACTOR_MODEL,
     thinking: parsed.thinking,
-    foldTokens: parsed.mode === "fold" ? (parsed.foldTokens ?? MODEL_CONTEXT_LIMIT) : undefined,
-    foldOnCacheExpiry: parsed.foldOnCacheExpiry,
+    compactTokens:
+      parsed.mode === "compact" ? (parsed.compactTokens ?? MODEL_CONTEXT_LIMIT) : undefined,
+    compactOnCacheExpiry: parsed.compactOnCacheExpiry,
     viewBudget: parsed.viewBudget,
     transientCustomTypes: parsed.transientCustomTypes,
     dream: resolveDreamConfig(parsed.dream, env),

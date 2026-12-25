@@ -46,7 +46,7 @@ export const nextPage = (page: InspectorPage, delta = 1, includeAgents = true) =
 export type InspectorAction = 'model' | { open: string };
 type Tone = 'accent' | 'muted' | 'dim' | 'error' | 'warning' | 'border';
 interface Options {
-  profile: string; session: string; children?: Children; usage: UsageLedger; memory: Pick<Memory, 'root' | 'size' | 'budget' | 'lastError' | 'progress' | 'onChange'>; page: InspectorPage;
+  chat: string; session: string; children?: Children; usage: UsageLedger; memory: Pick<Memory, 'root' | 'size' | 'budget' | 'lastError' | 'progress' | 'onChange'>; page: InspectorPage;
   rows: () => number; redraw: () => void; done: (action?: InspectorAction) => void;
   color: (tone: Tone, text: string) => string;
   context: () => number | null | undefined;
@@ -63,7 +63,7 @@ export class Inspector implements Component, Focusable {
   private scroll = 0;
   private lineCount = 0;
   private hintLines = 1;
-  private range: UsageRange = 'This session';
+  private range: UsageRange = 'This chat';
   private confirmDelete?: string;
   private notice = '';
   private ended = false;
@@ -179,9 +179,9 @@ export class Inspector implements Component, Focusable {
     return lines.flatMap(l => l ? wrapTextWithAnsi(l, width) : ['']);
   }
   render(width: number): string[] {
-    const { color, children, profile } = this.options;
+    const { color, children, chat } = this.options;
     const inner = Math.max(1, width - 2);
-    let title = `OptChat · ${profile} · ${pageNames[this.page]}`;
+    let title = `OptChat · ${chat} · ${pageNames[this.page]}`;
     let info: string, body: string[], hint: string;
     if (this.page !== 'agents' || !children) {
       const lines = this.page === 'usage' ? this.usageLines(inner) : this.activityLines(inner); this.lineCount = lines.length;

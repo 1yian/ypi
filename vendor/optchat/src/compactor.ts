@@ -66,7 +66,7 @@ export async function retryTransient(ask: () => Promise<AssistantMessage>, onRep
   }
 }
 
-/** The model is asked for 512 bytes; `accepted` is the longest line kept without a retry (the profile's summary size tolerance). */
+/** The model is asked for 512 bytes; `accepted` is the longest line kept without a retry (the chat's summary size tolerance). */
 export function createCompressor(registry: ModelRegistry, choice: () => ModelChoice,
   onUsage: (message: AssistantMessage) => void = () => {}, accepted = () => DEFAULT_SETTINGS.summaryAcceptBytes,
   retryDelays?: readonly number[], fallbacks: () => readonly ModelChoice[] = () => DEFAULT_COMPACTOR_FALLBACKS): Compressor {
@@ -102,7 +102,7 @@ export function createCompressor(registry: ModelRegistry, choice: () => ModelCho
       } finally { warmed(false); }
     };
     // Stay on a successful fallback for length-correction calls. A new compression
-    // starts at the profile's primary again; missing providers/auth are skipped.
+    // starts at the chat's primary again; missing providers/auth are skipped.
     const usableFallback = () => {
       for (let at = current + 1; at < choices.length; at++) {
         const candidate = registry.find(choices[at].provider, choices[at].model);

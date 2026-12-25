@@ -17,7 +17,8 @@ import {
   type TasksStateEvent,
 } from "./async-bash-ui.ts";
 import { createAutoExitController } from "./auto-exit.ts";
-import { isAutoMemoryProfile } from "./auto-memory.ts";
+import { isMainChat } from "./auto-memory.ts";
+import { CHAT_BINDING } from "./config.ts";
 import { CALM_EVENT, LEGACY_CALM_EVENT, loadCalmPreference, parseCalmEvent } from "./calm-state.ts";
 import { readDreamIndicator } from "./dream-store.ts";
 import { YpiEditor } from "./editor.ts";
@@ -243,26 +244,26 @@ function parseTierRoute(data: unknown): TierRoute | null {
 interface SessionStats {
   readonly key: string;
   readonly totals: Totals;
-  readonly profile: string | undefined;
+  readonly chat: string | undefined;
 }
 
 function collectSessionStats(entries: readonly SessionEntry[]): Omit<SessionStats, "key"> {
   const totals: Totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
-  let profile: string | undefined;
+  let chat: string | undefined;
   for (const entry of entries) {
     if (entry.type === "message") {
       const { message } = entry;
       if (message.role === "assistant" || message.role === "toolResult") {
         addUsage(totals, parseUsage(Reflect.get(message, "usage")));
       }
-    } else if (entry.type === "custom" && entry.customType === "optchat.profile") {
+    } else if (entry.type === "custom" && entry.customType === CHAT_BINDING) {
       const data: unknown = entry.data;
-      if (isRecord(data) && typeof data["name"] === "string") profile = data["name"];
+      if (isRecord(data) && typeof data["name"] === "string") chat = data["name"];
     } else {
       addUsage(totals, parseUsage(Reflect.get(entry, "usage")));
     }
   }
-  return { totals, profile };
+  return { totals, chat };
 }
 
 function readableNotice(text: string): string {
@@ -585,7 +586,7 @@ export default function ypiTui(pi: ExtensionAPI): void {
         },
         onCompactCommand: () => {
           if (!optchatActive) return false;
-          pi.events.emit("ypi:optchat-fold", { ctx });
+          pi.events.emit("ypi:optchat-compact", { ctx });
           return true;
         },
         onExportCommand: () => {
@@ -661,8 +662,8 @@ export default function ypiTui(pi: ExtensionAPI): void {
         return cache;
       };
 
-      const dreamState = (profile: string | undefined): StatusLine["dream"] => {
-        if (profile === undefined || !isAutoMemoryProfile(profile)) return undefined;
+      const dreamState = (chat: string | undefined): StatusLine["dream"] => {
+        if (chat === undefined || !isMainChat(chat)) return undefined;
         const now = Date.now();
         if (dream === undefined || now - dream.at > DREAM_POLL_MS) {
           dream = { at: now, state: readDreamIndicator() };
@@ -679,16 +680,16 @@ export default function ypiTui(pi: ExtensionAPI): void {
           cache = undefined;
         },
         render(width: number): string[] {
-          const { totals, profile } = readStats();
+          const { totals, chat } = readStats();
           const prompt = totals.input + totals.cacheRead + totals.cacheWrite;
           const statuses = footerData.getExtensionStatuses();
           return renderStatusLine(
             theme,
             {
               context: contextStatus(),
-              profile,
+              chat,
               cwd: ctx.sessionManager.getCwd(),
-              dream: dreamState(profile),
+              dream: dreamState(chat),
               notices: [...statuses]
                 .filter(([key]) => !HIDDEN_STATUS_KEYS.has(key))
                 .toSorted(([a], [b]) => a.localeCompare(b))

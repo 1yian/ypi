@@ -1,4 +1,4 @@
-export const AUTO_MEMORY_PROFILE = "main";
+export const MAIN_CHAT = "main";
 export const MEMORY_INDEX_NAME = "MEMORY.md";
 export const MEMORY_INDEX_MAX_LINES = 200;
 export const MEMORY_INDEX_MAX_BYTES = 25_000;

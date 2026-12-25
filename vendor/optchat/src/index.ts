@@ -1,15 +1,15 @@
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync, writeSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { hostname } from 'node:os';
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
-import { parseSkillBlock, type ExtensionAPI, type ExtensionContext, type ExtensionCommandContext, type SessionEntry } from '@earendil-works/pi-coding-agent';
+import { parseSkillBlock, type ExtensionAPI, type ExtensionContext, type ExtensionCommandContext, type SessionEntry, type SessionStartEvent } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { Memory, type Entry, type Kind } from './memory.ts';
 import { atomicWrite, storeFor } from './store.ts';
 import { createCompressor, DEFAULT_COMPACTOR_FALLBACKS } from './compactor.ts';
-import { createProfile, holdProfile, instructions, isWindows, lastProfile, listProfiles, loadConfig, profilePath, rememberProfile, saveConfig, ProfileBusyError, type ProfileConfig } from './profiles.ts';
+import { chatPath, holdChat, instructions, isWindows, loadConfig, saveConfig, type ChatConfig } from './chats.ts';
 import { allowSearch, CONTINUITY, IMPORT_GUIDANCE, MASTER, MASTER_NO_SUBAGENTS, modelsHint, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC, VIEW_DOC_NO_SUBAGENTS } from './prompts.ts';
 import { anthropicRequest, cachePayload, record } from './cache.ts';
 import { saveImages } from './images.ts';
@@ -27,27 +27,22 @@ import { UsageLedger } from './usage.ts';
 import { oneLine, showInspector, type InspectorPage } from './inspector.ts';
 import { showAgentView } from './agent-view.ts';
 import { inspectorShortcut, mountNavigation } from './navigation.ts';
-import { joinHeadless, listAttachableAgents, serveWindows } from './window-bridge.ts';
-import { openConnectedWindow, registerConnectedRenderer } from './connected-window.ts';
 import { createHandoffSummarizer } from './handoff.ts';
 import { mainTitle, TabTitle } from './title.ts';
 import { showModelPicker, showSettings } from './settings-page.ts';
 import { showMenu } from './menu.ts';
 
-const binding = 'optchat.profile';
+const BINDING = 'optchat.profile';
 const ANCHOR = 'optchat.anchor';
 
-function findAnchor(branch: readonly SessionEntry[], profile: string, allowAnyProfile = false): number | undefined {
-  let fallback: number | undefined;
+function findAnchor(branch: readonly SessionEntry[]): number | undefined {
   for (let i = branch.length - 1; i >= 0; i--) {
     const entry = branch[i];
     if (entry.type !== 'custom' || entry.customType !== ANCHOR || !record(entry.data)) continue;
-    const base = entry.data.base;
-    if (typeof base !== 'number' || !Number.isSafeInteger(base) || base < 0) continue;
-    if (entry.data.profile === profile) return base;
-    if (allowAnyProfile && fallback === undefined) fallback = base;
+    const { base } = entry.data;
+    if (typeof base === 'number' && Number.isSafeInteger(base) && base >= 0) return base;
   }
-  return fallback;
+  return undefined;
 }
 
 function inferBase(root: readonly Entry[], branchEntries: readonly { kind: Kind; text: string }[]): number {
@@ -66,20 +61,11 @@ function inferBase(root: readonly Entry[], branchEntries: readonly { kind: Kind;
   }
   return Math.max(0, root.length - branchEntries.length);
 }
-const CONNECT_MODES = ['auto', 'join', 'off'] as const;
-/** Print mode routes `process.stdout` to stderr so only the answer reaches stdout; the joined reply goes to fd 1 itself. */
-async function printReply(text: string) {
-  const bytes = Buffer.from(`${text}\n`);
-  for (let at = 0; at < bytes.length;) {
-    try { at += writeSync(1, bytes, at); }
-    catch (error) { if (!record(error) || error.code !== 'EAGAIN') throw error; await new Promise(resolve => setTimeout(resolve, 10)); }
-  }
-}
 const toggle = (prompt: string, line: string, on: boolean, after: string) => on === prompt.includes(line) ? prompt : on ? prompt.replace(after, after + line) : prompt.replace(line, '');
 /** A report run while idle reuses the last built prompt, so Previous exchange and Memory search changes since then are applied here. */
-export const promptFor = (prompt: string, { previousExchange, memorySearch }: ProfileConfig, viewDoc = VIEW_DOC) =>
+export const promptFor = (prompt: string, { previousExchange, memorySearch }: ChatConfig, viewDoc = VIEW_DOC) =>
   allowSearch(toggle(toggle(prompt, CONTINUITY, previousExchange, viewDoc), SEARCH_DOC, memorySearch, previousExchange ? viewDoc + CONTINUITY : viewDoc), memorySearch);
-interface Active { name: string; dir: string; config: ProfileConfig; memory: Memory; inbox: Inbox; children?: Children; usage: UsageLedger; unlock: () => Promise<void> }
+interface Active { name: string; dir: string; config: ChatConfig; memory: Memory; inbox: Inbox; children?: Children; usage: UsageLedger; unlock: () => Promise<void> }
 
 /** OptChat's own version, read from the package.json beside src/ (in the checkout and the npm package alike); none if unreadable. */
 export const version = ((): string | undefined => {
@@ -91,18 +77,13 @@ export const version = ((): string | undefined => {
 const brand = version ? `OptChat v${version}` : 'OptChat';
 
 const ANSWER_ROOM = 32_768;
-export interface OptChatCapabilities { guardedContextPath?: string; connectedWindows?: boolean; subagents?: boolean; viewBudget?: number; transientCustomTypes?: readonly string[]; foldTokens?: number; foldAfterIdle?: (model: ExtensionContext['model']) => number | undefined }
+export interface OptChatCapabilities { resolveChat: (event: SessionStartEvent, ctx: ExtensionContext) => { name: string; copied: boolean }; guardedContextPath?: string; subagents?: boolean; viewBudget?: number; transientCustomTypes?: readonly string[]; compactTokens?: number; compactAfterIdle?: (model: ExtensionContext['model']) => number | undefined }
 
-export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilities = {}) {
+export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilities) {
   const subagentsEnabled = capabilities.subagents !== false;
-  const connectedWindowsEnabled = subagentsEnabled && capabilities.connectedWindows !== false;
   const viewDoc = subagentsEnabled ? VIEW_DOC : VIEW_DOC_NO_SUBAGENTS;
   const transientMessages = new WeakSet<AgentMessage>();
   let active: Active | undefined;
-  let remote: Awaited<ReturnType<typeof openConnectedWindow>> | undefined;
-  /** `pi -p` on a profile another Pi owns: the prompt goes to a subagent in that Pi (--optchat-connect). */
-  let joined: Awaited<ReturnType<typeof joinHeadless>> | undefined;
-  let closeWindows: (() => Promise<void>) | undefined;
   let recovery: Promise<void> | undefined;
   let run: AgentMessage[] = [];
   let capped = 0;
@@ -113,7 +94,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
   let view: string | undefined;
   let prompt = '';
   let runStarted = false;
-  let foldRequested = false;
+  let compactRequested = false;
   let settledAt: number | undefined;
   let sessionBase = 0;
   let contextTokens: number | undefined;
@@ -146,26 +127,10 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
   const isPendingReport = (s: unknown): s is string | { text: string; count?: number } =>
     typeof s === 'string' || record(s) && typeof s.text === 'string' && (s.count === undefined || typeof s.count === 'number');
   const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
-  pi.registerFlag('optchat-profile', { description: 'OptChat profile (required for noninteractive sessions without a saved binding)', type: 'string' });
-  pi.registerFlag('optchat-connect', { description: 'pi -p on a profile open in another Pi: auto (join it if busy, default), join (only join), off (error if busy)', type: 'string', default: 'auto' });
-  if (connectedWindowsEnabled) {
-    pi.registerFlag('optchat-agent', { description: 'Open an existing background agent by exact ID in this terminal (TUI only; requires a running profile owner)', type: 'string' });
-  }
-  const connectMode = () => {
-    const mode = pi.getFlag('optchat-connect') ?? 'auto';
-    const known = CONNECT_MODES.find(m => m === mode);
-    if (!known) { process.exitCode = 1; throw new Error(`--optchat-connect must be ${CONNECT_MODES.join(', ')}; got ${String(mode)}`); }
-    return known;
-  };
-  /** Pi exits 0 after an extension error; a pipeline must see a failed join. */
-  const joinProfile = async (name: string) => {
-    try { return await joinHeadless(profilePath(name)); }
-    catch (error) { process.exitCode = 1; throw error; }
-  };
-  const required = () => { if (!active) throw new Error('Choose an OptChat profile first: /optchat profile'); return active; };
+  const required = () => { if (!active) throw new Error('This chat has no memory open. Restart ypi.'); return active; };
   const status = (ctx: ExtensionContext) => {
     const a = active;
-    if (!a) { ctx.ui.setStatus('optchat', subagentsEnabled ? 'OptChat: choose profile' : undefined); return; }
+    if (!a) { ctx.ui.setStatus('optchat', undefined); return; }
     // A display only: a broken import journal is refused where it matters, never here.
     let note = '';
     try { note = importing ? ' · importing' : pendingImport(a.dir) ? ' · import paused: /optchat import' : ''; }
@@ -193,7 +158,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
       }
     }
   };
-  // Shown as a dark background box, not as the user's own message. Before this profile has run once there is no
+  // Shown as a dark background box, not as the user's own message. Before this chat has run once there is no
   // built system prompt to reuse, so that rare case still goes through Pi's normal prompt path as a user message.
   const sendReport = (report: Report) => {
     const { text, count } = report;
@@ -225,39 +190,25 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
     providerContextTokens = undefined;
     trailingContextChars = 0;
     emitContext(undefined);
-    remote?.close(); remote = undefined; joined?.close(); joined = undefined;
     inspectorController?.abort(); unmountNavigation?.(); unmountNavigation = undefined;
     stopping = true; importController?.abort(); await importTask?.catch(() => {});
     if (!active) return;
     const old = active;
     try {
-      await closeWindows?.(); closeWindows = undefined;
       await recovery;
       await old.children?.close(); flush(); if (!pendingImport(old.dir)) old.inbox.recover(old.memory);
       // No checkpoint here: a host may kill Pi a second after asking it to stop (#220). The next turn's checkpoint commits what this wrote.
       await old.memory.close(); await checkpoints;
     } finally {
       await old.memory.close(); await old.unlock(); active = undefined;
-      run = []; capped = 0; previous = []; logged = 0; keep = 0; view = undefined; runStarted = false; foldRequested = false; settledAt = undefined; sessionBase = 0; providerContextTokens = undefined; trailingContextChars = 0; contextTokens = undefined; receipts.clear(); prompt = ''; idle = () => true;
+      run = []; capped = 0; previous = []; logged = 0; keep = 0; view = undefined; runStarted = false; compactRequested = false; settledAt = undefined; sessionBase = 0; providerContextTokens = undefined; trailingContextChars = 0; contextTokens = undefined; receipts.clear(); prompt = ''; idle = () => true;
       untitle?.(); untitle = undefined; title.clear(); working = false;
     }
   };
-  const CONNECT = 'Start a connected subagent conversation here', BACK = 'Back';
-  const chooseProfile = async (ctx: ExtensionContext): Promise<string | undefined> => {
-    // Outside the TUI (print, json, RPC hosts) never pick or create a profile: a dialog would hang the host, and a guess could write into the wrong memory.
-    if (ctx.mode !== 'tui') return undefined;
-    const names = listProfiles(), last = lastProfile();
-    if (last) names.sort((a, b) => Number(b === last) - Number(a === last));
-    const selected = await ctx.ui.select('OptChat profile', [...names, '+ Create profile']);
-    if (selected !== '+ Create profile') return selected;
-    const name = (await ctx.ui.input('New profile name', 'work or personal'))?.trim();
-    if (!name) return undefined;
-    createProfile(name); return name;
-  };
-  const openProfile = async (name: string, ctx: ExtensionContext) => {
-    const dir = profilePath(name);
-    if (!existsSync(dir)) throw new Error(`Profile ${name} does not exist. Use /optchat profile to create it.`);
-    const unlock = await holdProfile(storeFor(dir), dir, name, `${name} · PID ${process.pid} · ${hostname()} · ${ctx.cwd}`, warning => ctx.ui.notify(warning, 'warning'));
+  const openChat = async (name: string, ctx: ExtensionContext) => {
+    const dir = chatPath(name);
+    if (!existsSync(dir)) throw new Error(`Chat ${name} has no folder at ${dir}.`);
+    const unlock = await holdChat(storeFor(dir), dir, name, `${name} · PID ${process.pid} · ${hostname()} · ${ctx.cwd}`, warning => ctx.ui.notify(warning, 'warning'));
     let openingMemory: Memory | undefined;
     try {
       const config = loadConfig(dir);
@@ -265,7 +216,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
       const usage = new UsageLedger(dir);
       usage.backfill(ctx.sessionManager.getEntries(), sessionId);
       const pending = join(dir, 'pending-reports.json');
-      const saved: unknown = connectedWindowsEnabled && existsSync(pending) ? JSON.parse(readFileSync(pending, 'utf8')) : [];
+      const saved: unknown = subagentsEnabled && existsSync(pending) ? JSON.parse(readFileSync(pending, 'utf8')) : [];
       if (!Array.isArray(saved) || !saved.every(isPendingReport)) throw new Error('Invalid pending report journal.');
       const memory = await Memory.open(memoryDirectory(dir), createCompressor(ctx.modelRegistry, () => config.compactor, message => {
         usage.compression(message, 'compactor', sessionId);
@@ -276,36 +227,32 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
       const recovered = pendingImport(dir) ? 0 : inbox.recover(memory);
       if (recovered) ctx.ui.notify(`Recovered ${recovered} unanswered inputs into ${name}'s memory. Ask to continue them when ready.`, 'info');
       const children = subagentsEnabled ? new Children(memory, ctx.modelRegistry, () => config.subagent, () => `${instructions(dir)}\n\n${IMPORT_GUIDANCE}`,
-        deliverReport, text => ctx.ui.notify(text, 'error'), dir, { recoverHistory: connectedWindowsEnabled, parentSession: sessionId, usage, builtins: () => loadedBuiltins(pi), settings: () => config, hold: holdReports,
+        deliverReport, text => ctx.ui.notify(text, 'error'), dir, { recoverHistory: true, parentSession: sessionId, usage, builtins: () => loadedBuiltins(pi), settings: () => config, hold: holdReports,
           summarizeHandoff: createHandoffSummarizer(ctx.modelRegistry, () => config.compactor, message => usage.compression(message, 'compactor', sessionId)) }) : undefined;
       const loggedReports = new Set(memory.root.map(e => e.receipt));
       // Reports a crash held back with their unfinished siblings are delivered now, as they are.
       reports = saved.map(s => typeof s === 'string' ? { text: s } : { text: s.text, count: s.count })
         .filter(r => !loggedReports.has(reportReceipt(r.text)));
-      if (connectedWindowsEnabled) atomicWrite(pending, JSON.stringify(reports));
-      rememberProfile(name);
+      if (subagentsEnabled) atomicWrite(pending, JSON.stringify(reports));
       active = { name, dir, config, memory, inbox, children, usage, unlock }; fault = undefined; idle = () => ctx.isIdle();
       providerContextTokens = undefined;
       trailingContextChars = 0;
       pi.events.emit('ypi:optchat-active', { active: true });
       emitContext(estimateIdleContextTokens(active, ctx));
       if (subagentsEnabled && children && ctx.mode === 'tui') unmountNavigation = mountNavigation(ctx, children, memory, shortcut, page => { void inspect(ctx, page); });
-      // A one-shot run (`pi -p`, JSON) exits after its own prompt, which would end every conversation connected to it.
-      if (connectedWindowsEnabled && children && ctx.mode !== 'print' && ctx.mode !== 'json') closeWindows = await serveWindows(dir, children, () => !stopping && !importing && !pendingImport(dir), deliverReport);
       untitle = children?.subscribe(() => showTitle(ctx)); showTitle(ctx);
       status(ctx);
       if (subagentsEnabled) {
         ctx.ui.notify(`${brand} · ${name} · ${memory.root.length} messages\nCompactor: ${config.compactor.provider}/${config.compactor.model} (${config.compactor.thinking})`, 'info');
       }
       const queuedReports = [...reports];
-      if (connectedWindowsEnabled && children && !pendingImport(dir)) {
+      if (children && !pendingImport(dir)) {
         const recover = (work: Promise<void>, what: string) => work.catch(error => ctx.ui.notify(`${what}: ${errorText(error)}`, 'error'));
         // Only an interactive Pi picks cut-off subagents up: a one-shot headless run would stop them again as it exits.
         recovery = Promise.all([recover(children.recoverHandoffs(), 'Handoff recovery'), ...ctx.mode === 'tui' ? [recover(children.resumeCutOff(), 'Resuming subagents')] : []]).then(() => {});
       }
-      if (connectedWindowsEnabled) setImmediate(() => { if (active?.memory === memory && !pendingImport(dir)) for (const r of queuedReports) sendReport(r); });
+      if (subagentsEnabled) setImmediate(() => { if (active?.memory === memory && !pendingImport(dir)) for (const r of queuedReports) sendReport(r); });
     } catch (error) {
-      await closeWindows?.(); closeWindows = undefined;
       untitle?.(); untitle = undefined; title.clear();
       if (active && active.memory === openingMemory) {
         unmountNavigation?.(); unmountNavigation = undefined;
@@ -316,7 +263,8 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
     }
   };
 
-  const syncMemoryToBranch = async (ctx: ExtensionContext, allowAnyAnchorProfile = false) => {
+  const saveAnchor = () => pi.appendEntry(ANCHOR, { profile: required().name, base: sessionBase });
+  const syncMemoryToBranch = async (ctx: ExtensionContext) => {
     const a = active;
     if (!a) return;
     run = [];
@@ -332,8 +280,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
     a.inbox.clear();
     const branch = ctx.sessionManager.getBranch();
     const branchEntries = branchMemoryEntries(branch, capabilities.transientCustomTypes);
-    const anchored = findAnchor(branch, a.name, allowAnyAnchorProfile);
-    const base = Math.min(anchored ?? sessionBase, a.memory.root.length);
+    const base = Math.min(findAnchor(branch) ?? sessionBase, a.memory.root.length);
     sessionBase = base;
     const target: Array<{ kind: Kind; text: string; date: string; receipt?: string }> = [
       ...a.memory.root.slice(0, base).map(e => ({ kind: e.kind, text: e.text, date: e.date, ...(e.receipt ? { receipt: e.receipt } : {}) })),
@@ -360,85 +307,21 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
 
   pi.on('session_start', async (event, ctx) => {
     stopping = false;
-    const entries = ctx.sessionManager.getEntries();
-    const saved = entries.findLast(e => e.type === 'custom' && e.customType === binding);
-    const boundName = saved?.type === 'custom' && record(saved.data) && typeof saved.data.name === 'string' ? saved.data.name : undefined;
-    // A session with conversation in it belongs to its profile. One that is only bound (a fresh `/optchat profile` session) may still pick another.
-    const settled = boundName !== undefined && entries.some(e => e.type === 'message' || e.type === 'custom_message');
-    const flag = pi.getFlag('optchat-profile');
     try {
-      if (boundName && typeof flag === 'string' && flag !== boundName) throw new Error(`Session belongs to ${boundName}; cannot resume it as ${flag}.`);
-      const agentId = connectedWindowsEnabled ? pi.getFlag('optchat-agent') : undefined;
-      if (agentId !== undefined) {
-        if (typeof agentId !== 'string' || !agentId.trim()) throw new Error('--optchat-agent requires an exact agent ID');
-        if (ctx.mode !== 'tui') { process.exitCode = 1; throw new Error('--optchat-agent requires interactive Pi (not print, JSON or RPC mode)'); }
-        if (settled) throw new Error('This session already contains a main conversation. Open the agent in a fresh Pi session.');
-        const name = boundName ?? (typeof flag === 'string' ? flag : undefined);
-        if (!name) throw new Error('--optchat-agent needs a profile: pass --optchat-profile');
-        remote = await openConnectedWindow(pi, ctx, name, text => title.show(t => ctx.ui.setTitle(t), text), agentId);
-        fault = undefined;
-        // Pi sets its own title after session_start; retain the attached window title too.
-        for (const ms of [0, 250, 1000]) setTimeout(() => title.reapply(), ms).unref();
-        return;
-      }
-      let name = boundName ?? (typeof flag === 'string' ? flag : await chooseProfile(ctx));
-      // Only plain `pi -p` joins: JSON and RPC output carry Pi's own events, which a joined reply would bypass.
-      const connect = ctx.mode === 'print' ? connectMode() : 'off';
-      if (connect === 'join' && !name) { process.exitCode = 1; throw new Error('--optchat-connect join needs a profile: pass --optchat-profile'); }
-      for (;;) {
-        if (!name) { status(ctx); return; }
-        try {
-          if (connect === 'join') joined = await joinProfile(name);
-          else await openProfile(name, ctx);
-          break;
-        } catch (error) {
-          if (error instanceof ProfileBusyError && connect === 'auto') { joined = await joinProfile(name); break; }
-          if (!(error instanceof ProfileBusyError) || ctx.mode !== 'tui' || !connectedWindowsEnabled) throw error;
-          // A resumed conversation already belongs to this profile, so another profile needs a new session (/optchat profile).
-          // Older owners have no listing protocol. Keep their existing Connect/Back menu rather than failing startup.
-          const listed = settled ? undefined : await listAttachableAgents(profilePath(name)).catch(() => undefined);
-          const agents = listed ?? [];
-          const hint = listed?.length === 0 ? '\nNo background agents are running. Ask the main agent to start one.' : '';
-          const labels = new Map(agents.map(agent => [`Open subagent ${agent.id} · ${agent.state} · ${oneLine(agent.task).slice(0, 80)}`, agent.id]));
-          const choice = await ctx.ui.select(`${name} is open in another window\n${error.owner}${hint}`,
-            [CONNECT, ...labels.keys(), ...(settled ? [] : [BACK])]);
-          const agentId = choice && labels.get(choice);
-          if (agentId) {
-            try {
-              remote = await openConnectedWindow(pi, ctx, name, text => title.show(t => ctx.ui.setTitle(t), text), agentId, true);
-              fault = undefined;
-              // An attached terminal saves no profile binding: its Pi session never persists, so there is nothing to resume.
-              for (const ms of [0, 250, 1000]) setTimeout(() => title.reapply(), ms).unref();
-              return;
-            } catch (error) {
-              ctx.ui.notify(errorText(error), 'error');
-              continue; // It may have finished while the menu was open: refresh, never spawn a replacement.
-            }
-          }
-          if (choice === CONNECT) { remote = await openConnectedWindow(pi, ctx, name, text => title.show(t => ctx.ui.setTitle(t), text)); fault = undefined; break; }
-          if (choice !== BACK) throw error;
-          name = await chooseProfile(ctx);
-        }
-      }
-      if (name !== boundName) pi.appendEntry(binding, { name });
-      if (active) {
-        const branch = ctx.sessionManager.getBranch();
-        const branchEntries = branchMemoryEntries(branch, capabilities.transientCustomTypes);
-        const anchored = findAnchor(branch, active.name, event.reason === 'fork');
-        sessionBase = Math.min(anchored ?? inferBase(active.memory.root, branchEntries), active.memory.root.length);
-        if (event.reason === 'fork') {
-          await syncMemoryToBranch(ctx, true);
-        }
-        if (findAnchor(branch, active.name, false) === undefined) {
-          pi.appendEntry(ANCHOR, { profile: active.name, base: sessionBase });
-        }
-      }
+      const { name, copied } = capabilities.resolveChat(event, ctx);
+      await openChat(name, ctx);
+      const { memory } = required();
+      const branch = ctx.sessionManager.getBranch(), anchor = findAnchor(branch);
+      sessionBase = Math.min(anchor ?? inferBase(memory.root, branchMemoryEntries(branch, capabilities.transientCustomTypes)), memory.root.length);
+      if (copied) await syncMemoryToBranch(ctx);
+      if (copied || anchor === undefined) saveAnchor();
     } catch (error) {
       if (active) await stop().catch(() => {});
-      fault = errorText(error);
-      // Pi reports a throwing handler on stderr (print) or as an extension_error event (RPC); notify there is a no-op or easy to miss.
-      if (ctx.mode !== 'tui') throw error;
-      ctx.ui.notify(fault, 'error');
+      const reason = fault = errorText(error);
+      process.once('exit', () => { process.stderr.write(`ypi: ${reason}\n`); });
+      if (ctx.mode !== 'tui') process.exit(1);
+      ctx.shutdown();
+      return;
     }
     // Pi sets its own title once every session_start handler has finished, so put ours back afterwards.
     for (const ms of [0, 250, 1000]) setTimeout(() => title.reapply(), ms).unref();
@@ -448,19 +331,15 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
   // Pi shows nothing when a switch is cancelled, so say why and what lets it through.
   const blockSwitch = (command: string, ctx: ExtensionContext) => {
     const children = active?.children, runs = children?.active ? children.ids.flatMap(id => children.live(id)?.info ?? []) : [];
-    const label = (run: RunInfo) => !isActiveRun(run) ? 'finishing' : run.connected ? 'connected window'
+    const label = (run: RunInfo) => !isActiveRun(run) ? 'finishing'
       : run.state === 'paused' ? 'interrupted, waiting for you' : run.state === 'stopping' ? 'stopping' : 'working';
-    const own = runs.filter(run => !run.connected), it = own.length === 1 ? 'it' : 'them';
-    const how = [
-      ...own.length ? [own.some(run => run.state === 'paused') ? `Open ${it} in /optchat agents and message ${it} to resume, or press Ctrl+X twice to stop.`
-        : `Wait for ${it} to finish, or open ${it} in /optchat agents and press Ctrl+X twice.`] : [],
-      ...runs.length > own.length ? [own.length || runs.length > 1 ? 'A connected window\'s agent ends when its window runs /complete or closes.' : 'It ends when that window runs /complete or closes.'] : [],
-    ];
-    const why = remote && !remote.ended ? 'in a connected window. Run /complete to end this conversation, then open a new Pi window.'
-      : importing ? 'while an import is open. Close the import dialog or pause the import (Escape), then try again.'
+    const it = runs.length === 1 ? 'it' : 'them';
+    const how = runs.some(run => run.state === 'paused') ? `Open ${it} in /optchat agents and message ${it} to resume, or press Ctrl+X twice to stop.`
+      : `Wait for ${it} to finish, or open ${it} in /optchat agents and press Ctrl+X twice.`;
+    const why = importing ? 'while an import is open. Close the import dialog or pause the import (Escape), then try again.'
       : !children?.active ? undefined
       : !runs.length ? 'while agents are starting or finishing. Try again in a moment.'
-      : `while ${runs.length === 1 ? '1 agent is' : `${runs.length} agents are`} active: ${runs.map(run => `${run.id} (${label(run)})`).join(', ')}. ${how.join(' ')}`;
+      : `while ${runs.length === 1 ? '1 agent is' : `${runs.length} agents are`} active: ${runs.map(run => `${run.id} (${label(run)})`).join(', ')}. ${how}`;
     if (!why) return undefined;
     ctx.ui.notify(`${command} is blocked ${why}`, 'warning');
     return { cancel: true };
@@ -468,36 +347,26 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
   pi.on('session_before_switch', (event, ctx) => blockSwitch(event.reason === 'new' ? '/new' : '/resume', ctx));
   pi.on('session_before_fork', (event, ctx) => blockSwitch(event.position === 'at' ? '/clone' : '/fork', ctx));
   pi.on('session_before_tree', (_event, ctx) => blockSwitch('/tree', ctx));
-  pi.on('session_tree', async (_event, ctx) => {
+  const memoryHasMore = (memory: Memory, left: readonly SessionEntry[]) =>
+    memory.root.length > (findAnchor(left) ?? sessionBase) + branchMemoryEntries(left, capabilities.transientCustomTypes).length;
+  pi.on('session_tree', async (event, ctx) => {
     if (!active || importing || pendingImport(active.dir)) return;
     try {
-      await syncMemoryToBranch(ctx);
+      if (memoryHasMore(active.memory, event.oldLeafId ? ctx.sessionManager.getBranch(event.oldLeafId) : [])) {
+        ctx.ui.notify('Memory keeps everything: this chat has messages in it that are not in this file.', 'warning');
+      } else await syncMemoryToBranch(ctx);
+      saveAnchor();
     } catch (error) {
       fault = errorText(error);
-      ctx.ui.notify(`OptChat could not rewind memory: ${fault}`, 'error');
+      ctx.ui.notify(`Could not rewind memory: ${fault}`, 'error');
     }
   });
   pi.on('input', async (event, ctx) => {
-    if (joined) {
-      try {
-        if (event.images?.length) throw new Error('Joining a running profile accepts text only; provide a file path for the agent to read.');
-        await printReply(await joined.ask(event.text, ctx.cwd));
-      } catch (error) { process.stderr.write(`OptChat: ${errorText(error)}\n`); process.exitCode = 1; }
-      return { action: 'handled' };
-    }
-    if (remote) {
-      try {
-        if (event.images?.length) throw new Error('Connected windows currently accept text only; provide a file path for the agent to read.');
-        await remote.submit(event.text);
-      } catch (error) { ctx.ui.notify(errorText(error), 'error'); ctx.ui.setEditorText(event.text); }
-      return { action: 'handled' };
-    }
     if (!active) {
-      // Without a profile or flag, a headless run is plain Pi. A requested profile that failed to open refuses instead of running without memory.
-      if (ctx.mode !== 'tui' && !fault) return { action: 'continue' };
-      ctx.ui.notify(fault ?? 'Select a profile with /optchat profile before chatting.', 'error'); return { action: 'handled' };
+      if (!fault) return { action: 'continue' };
+      ctx.ui.notify(fault, 'error'); return { action: 'handled' };
     }
-    if (importing || pendingImport(active.dir)) { ctx.ui.notify('This profile has an import in progress. Use /optchat import to resume or discard it, or switch profiles.', 'info'); return { action: 'handled' }; }
+    if (importing || pendingImport(active.dir)) { ctx.ui.notify('This chat has an import in progress. Use /optchat import to resume or discard it.', 'info'); return { action: 'handled' }; }
     if (event.source !== 'extension') {
       try { active.inbox.record(event.text, event.streamingBehavior !== undefined); }
       catch (error) { ctx.ui.notify(`Could not save input: ${errorText(error)}`, 'error'); return { action: 'handled' }; }
@@ -514,22 +383,24 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
     const last = ctx.sessionManager.getBranch().filter(e => e.type === 'message' && e.message.role === 'assistant' && e.message.stopReason !== 'error' && e.message.stopReason !== 'aborted').at(-1);
     return last?.type === 'message' && last.message.role === 'assistant' ? ctx.modelRegistry.find(last.message.provider, last.message.model) : undefined;
   };
-  const effectiveFoldTokens = (ctx: ExtensionContext): number | undefined => {
-    const fold = capabilities.foldTokens;
-    if (fold === undefined) return undefined;
+  const effectiveCompactTokens = (ctx: ExtensionContext): number | undefined => {
+    const limit = capabilities.compactTokens;
+    if (limit === undefined) return undefined;
     const contextWindow = cachedModel(ctx)?.contextWindow ?? ctx.model?.contextWindow;
-    return contextWindow !== undefined && contextWindow > 0 ? Math.min(fold, contextWindow - Math.min(ANSWER_ROOM, Math.round(contextWindow / 8))) : fold;
+    return contextWindow !== undefined && contextWindow > 0 ? Math.min(limit, contextWindow - Math.min(ANSWER_ROOM, Math.round(contextWindow / 8))) : limit;
   };
   const usedTokens = () => providerContextTokens === undefined ? 0 : providerContextTokens + Math.ceil(trailingContextChars / 4);
   const charsPerToken = () => usedTokens() > 0 ? Math.min(4, ((view?.length ?? 0) + chars(refreshedRun(run, keep, ''))) / usedTokens()) : 4;
   const startRun = (ctx: ExtensionContext) => {
     flush(); keep = 0; runStarted = true;
-    const fold = effectiveFoldTokens(ctx);
-    const limit = fold === undefined ? undefined : capabilities.foldAfterIdle?.(cachedModel(ctx));
-    const cold = limit !== undefined && cacheIdleMs(ctx) >= limit;
-    if (fold === undefined || view === undefined || cold || Math.max((view.length + chars(run) + capped) / 4, usedTokens()) >= fold) { run = []; capped = 0; logged = 0; view = undefined; providerContextTokens = undefined; trailingContextChars = 0; }
-    const config = active?.config;
-    previous = fold === undefined ? config?.previousExchange ? previousExchange(ctx.sessionManager.getBranch(), config.previousExchangeKB * 1000) : [] : [];
+    const compactAt = effectiveCompactTokens(ctx);
+    const idleLimit = compactAt === undefined ? undefined : capabilities.compactAfterIdle?.(cachedModel(ctx));
+    const cold = idleLimit !== undefined && cacheIdleMs(ctx) >= idleLimit;
+    if (compactAt === undefined || view === undefined || cold || Math.max((view.length + chars(run) + capped) / 4, usedTokens()) >= compactAt) {
+      run = []; capped = 0; logged = 0; view = undefined; providerContextTokens = undefined; trailingContextChars = 0;
+      const config = active?.config;
+      previous = config?.previousExchange ? previousExchange(ctx.sessionManager.getBranch(), config.previousExchangeKB * 1000) : [];
+    }
     pi.appendEntry(RUN_BOUNDARY, { state: 'start' });
   };
   // A report sent while Pi is idle starts its run without before_agent_start; it reuses the last built prompt.
@@ -541,7 +412,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
     if (!active) return; // Plain Pi run: leave Pi's own prompt untouched.
     startRun(ctx);
     const a = required();
-    // Pi's own prompt sections (AGENTS.md files, skills, cwd) stay; the profile's instructions go last.
+    // Pi's own prompt sections (AGENTS.md files, skills, cwd) stay; the chat's instructions go last.
     syncSearch(a.config);
     const preamble = subagentsEnabled ? `${MASTER}\n\n${modelsHint(a.config.subagent)}` : MASTER_NO_SUBAGENTS;
     event.systemPromptOptions.customPrompt = allowSearch(`${preamble}\n\n${viewDoc}${a.config.previousExchange ? CONTINUITY : ''}${a.config.memorySearch ? SEARCH_DOC : ''}`, a.config.memorySearch);
@@ -646,7 +517,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
     try {
       if (!active) return; // Plain Pi run: pass context through unmodified.
       const a = required();
-      if (importing || pendingImport(a.dir)) throw new Error('Profile is unavailable while importing.');
+      if (importing || pendingImport(a.dir)) throw new Error('The chat is unavailable while importing.');
       if (fault) throw new Error(fault);
       let viewRebuilt = false;
       if (view === undefined) {
@@ -670,12 +541,12 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
       const current = ctx.getSystemPrompt();
       if (current.startsWith(MASTER.slice(0, 40))) prompt = current;
       // A turn past its budget moves its steps into the view, keeping the task and the last tool call whole (#146).
-      const foldLimit = effectiveFoldTokens(ctx);
-      const turnBudget = foldLimit !== undefined
-        ? Math.max(0, foldLimit * charsPerToken() - view.length)
+      const compactLimit = effectiveCompactTokens(ctx);
+      const turnBudget = compactLimit !== undefined
+        ? Math.max(0, compactLimit * charsPerToken() - view.length)
         : refreshBudget(ctx.model?.contextWindow, refreshFraction(a.config.refreshAt));
-      const refresh = refreshPoint(run, keep, turnBudget, foldRequested);
-      foldRequested = false;
+      const refresh = refreshPoint(run, keep, turnBudget, compactRequested);
+      compactRequested = false;
       if (refresh) {
         const { cut, size } = refresh, began = Date.now();
         const detail = `${Math.round(size / 4000)}k`;
@@ -705,17 +576,17 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
   });
   pi.on('before_provider_request', (event, ctx) => anthropicRequest(ctx.model, event.payload) ? cachePayload(event.payload) : event.payload);
   pi.on('cache_warming_decision', () => ({ action: 'stop' }));
-  const foldNow = async (ctx: ExtensionContext, signal?: AbortSignal): Promise<void> => {
+  const compactNow = async (ctx: ExtensionContext, signal?: AbortSignal): Promise<void> => {
     if (!active) return;
-    if (runStarted) { foldRequested = true; return; }
+    if (runStarted) { compactRequested = true; return; }
     const a = required();
     const began = Date.now();
-    const foldedTokens = Math.round((chars(run) + capped) / 4);
+    const compactedTokens = Math.round((chars(run) + capped) / 4);
     try {
       flush();
-      const label = foldedTokens >= 1000 ? `${Math.round(foldedTokens / 1000)}k` : `${foldedTokens}`;
-      ctx.ui.setWorkingMessage(`OptChat: folding ${label} tokens into memory…`);
-      pi.events.emit('ypi:optchat-compacting', { active: true, ...(foldedTokens > 0 ? { detail: label } : {}) });
+      const label = compactedTokens >= 1000 ? `${Math.round(compactedTokens / 1000)}k` : `${compactedTokens}`;
+      ctx.ui.setWorkingMessage(`Compacting ${label} tokens into memory…`);
+      pi.events.emit('ypi:optchat-compacting', { active: true, ...(compactedTokens > 0 ? { detail: label } : {}) });
       await a.memory.settle(signal);
       run = [];
       capped = 0;
@@ -730,27 +601,27 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
       const elapsed = ((Date.now() - began) / 1000).toFixed(1);
       const modelLabel = `${a.config.compactor.provider}/${a.config.compactor.model}`;
       if (!subagentsEnabled) return;
-      if (foldedTokens > 0) {
-        ctx.ui.notify(`OptChat folded ~${label} tokens into memory (${elapsed}s via ${modelLabel}).`, 'info');
+      if (compactedTokens > 0) {
+        ctx.ui.notify(`Compacted ~${label} tokens into memory (${elapsed}s via ${modelLabel}).`, 'info');
       } else {
-        ctx.ui.notify(`OptChat memory is up to date (${elapsed}s via ${modelLabel}).`, 'info');
+        ctx.ui.notify(`Memory is up to date (${elapsed}s via ${modelLabel}).`, 'info');
       }
     } catch (error) {
-      ctx.ui.notify(`OptChat fold failed: ${errorText(error)}`, 'error');
+      ctx.ui.notify(`Compact failed: ${errorText(error)}`, 'error');
     } finally {
       ctx.ui.setWorkingMessage();
       pi.events.emit('ypi:optchat-compacting', { active: false });
     }
   };
-  pi.events.on('ypi:optchat-fold', (data: unknown) => {
+  pi.events.on('ypi:optchat-compact', (data: unknown) => {
     if (!active || !record(data)) return;
     const ctx = data.ctx as ExtensionContext | undefined;
     if (!ctx) return;
-    void foldNow(ctx);
+    void compactNow(ctx);
   });
   pi.on('session_before_compact', async (event, ctx) => {
     if (!active) return;
-    if (event.reason !== 'threshold') await foldNow(ctx, event.signal);
+    if (event.reason !== 'threshold') await compactNow(ctx, event.signal);
     return { cancel: true };
   });
   const collectUsage = (ctx: ExtensionContext) => {
@@ -766,27 +637,26 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
     if (runStarted) pi.appendEntry(RUN_BOUNDARY, { state: 'end' });
     runStarted = false; settledAt = Date.now(); status(ctx);
     working = false; showTitle(ctx);
-    if (foldRequested) { foldRequested = false; await foldNow(ctx); }
+    if (compactRequested) { compactRequested = false; await compactNow(ctx); }
     if (active) {
       const dir = active.dir;
       checkpoints = checkpoints.then(() => checkpoint(dir)).catch(error => ctx.ui.notify(`Local checkpoint failed: ${errorText(error)}`, 'error'));
       await checkpoints;
     }
   });
-  if (connectedWindowsEnabled) registerConnectedRenderer(pi);
   if (subagentsEnabled) registerReportRenderer(pi);
   const [zoom, date] = memoryTools(() => required().memory, subagentsEnabled ? id => required().children?.transcript(id) : undefined);
   pi.registerTool(zoom); pi.registerTool(date);
   pi.registerTool({ ...searchTool(() => required().memory), defaultActive: false });
   // The tool and its prompt line change together, once per toggle, so the cached prefix is otherwise stable.
   // Synced on save too: a report turn started while idle reuses the tool set without before_agent_start.
-  const syncSearch = ({ memorySearch }: ProfileConfig) => {
+  const syncSearch = ({ memorySearch }: ChatConfig) => {
     const tools = pi.getActiveTools();
     if (tools.includes('search') !== memorySearch) pi.setActiveTools(memorySearch ? [...tools, 'search'] : tools.filter(name => name !== 'search'));
   };
   if (subagentsEnabled) {
     pi.registerTool({ name: 'spawn', label: 'Spawn background agents',
-      description: 'Start background subagents, returning IDs immediately. Use only when the user asks. Give each task the cwd of the project it works on, so the subagent starts there with that project\'s AGENTS.md. Leave a task\'s model unset for the profile\'s default; name one only when the user asks, with an id from models(). Each receives the current memory view and read-only zoom/date. Whether children may delegate further, and how many agents may run at once, is set per profile. Completion reports arrive automatically; never poll or sleep waiting for them.',
+      description: 'Start background subagents, returning IDs immediately. Use only when the user asks. Give each task the cwd of the project it works on, so the subagent starts there with that project\'s AGENTS.md. Leave a task\'s model unset for the chat\'s default; name one only when the user asks, with an id from models(). Each receives the current memory view and read-only zoom/date. Whether children may delegate further, and how many agents may run at once, is set per chat. Completion reports arrive automatically; never poll or sleep waiting for them.',
       parameters: Type.Object({ tasks: TASKS }),
       async execute(_id, args, signal, _update, ctx) {
         const text = await required().children!.start(args.tasks, ctx.cwd, signal); status(ctx);
@@ -801,12 +671,12 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
   }
 
   /** The settings page's options: every model Pi is logged in to, with the thinking levels it takes, sorted so each provider's models sit together. */
-  const settingsOptions = (ctx: ExtensionContext, a: Active) => ({ profile: a.name, config: a.config, subagents: subagentsEnabled,
+  const settingsOptions = (ctx: ExtensionContext, a: Active) => ({ chat: a.name, config: a.config, subagents: subagentsEnabled,
     models: ctx.modelRegistry.getAvailable().map(m => ({ name: `${m.provider}/${m.id}`, thinking: getSupportedThinkingLevels(m) })).sort((x, y) => x.name.localeCompare(y.name)),
-    save: (config: ProfileConfig) => { saveConfig(a.dir, config); syncSearch(config); } });
+    save: (config: ChatConfig) => { saveConfig(a.dir, config); syncSearch(config); } });
   const pickModel = async (ctx: ExtensionContext, role: 'compactor' | 'subagent') => {
     const a = required();
-    if (ctx.mode !== 'tui') throw new Error('Choosing a model requires interactive Pi. Edit config.json in the profile directory instead.');
+    if (ctx.mode !== 'tui') throw new Error('Choosing a model requires interactive Pi. Edit config.json in the chat directory instead.');
     const choice = await showModelPicker(ctx, role, settingsOptions(ctx, a));
     if (choice) ctx.ui.notify(`${role}: ${choice.provider}/${choice.model} (${choice.thinking}); applies to new calls.`, 'info');
   };
@@ -820,7 +690,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
       if (importing) throw new Error('Close the import dialog before opening the inspector.');
       inspectorController = controller;
       const signal = inspectorController.signal;
-      const action = await showInspector(ctx, { profile: a.name, session: ctx.sessionManager.getSessionId(), children: a.children, usage: a.usage, memory: a.memory, page, signal,
+      const action = await showInspector(ctx, { chat: a.name, session: ctx.sessionManager.getSessionId(), children: a.children, usage: a.usage, memory: a.memory, page, signal,
         context: () => contextTokens,
         refreshUsage: () => { collectUsage(ctx); try { a.children?.collectUsage(); } catch (error) { ctx.ui.notify(`Could not save child usage: ${errorText(error)}`, 'error'); } },
       });
@@ -833,13 +703,13 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
   if (subagentsEnabled) {
     pi.registerShortcut(shortcut, { description: 'Inspect OptChat agents, usage and background activity', handler: ctx => inspect(ctx, 'agents') });
   }
+  const optchatCompletions = ['settings', 'model', ...(subagentsEnabled ? ['agents', 'agents model'] : []), 'usage', 'activity', 'instructions', 'browse', 'import'];
   const command = async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
-    if (remote && !remote.ended) { ctx.ui.notify('Manage this profile in its original window. Here use /tell-main or /complete.', 'info'); return; }
-    if (importing) throw new Error('Close the import dialog before changing profile settings.');
+    if (importing) throw new Error('Close the import dialog before changing settings.');
     let action = args.trim();
     if (!action) {
       const a = active;
-      action = await showMenu(ctx, brand, a && { profile: a.name, messages: a.memory.root.length, pending: a.memory.pending,
+      action = await showMenu(ctx, brand, a && { chat: a.name, messages: a.memory.root.length, pending: a.memory.pending,
         compactor: a.config.compactor, ...(subagentsEnabled ? { agents: a.config.subagent } : {}), error: a.memory.lastError }, subagentsEnabled) ?? '';
     }
     if (action === 'import') {
@@ -873,36 +743,19 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
         }, () => a.config.summaryAcceptBytes, undefined, () => a.config.compactorFallbacks ?? DEFAULT_COMPACTOR_FALLBACKS);
         const completed = await showProgress(ctx, job, (signal, progress) => runImport(a.dir, compress, signal, a.config.jobs, progress), signal);
         ctx.ui.notify(completed ? `Imported ${job.added} messages into ${a.name}. Previous memory retained at ${job.previous === '.' ? a.dir : join(a.dir, job.previous)}.`
-          : 'Import paused. Use /optchat import to resume. Other profiles remain available.', 'info');
+          : 'Import paused. Use /optchat import to resume.', 'info');
       })();
       let failure: unknown;
       try { await importTask; } catch (error) { failure = error; }
       finally { importing = false; importTask = undefined; importController = undefined; ctx.ui.setWidget('optchat-import', undefined); }
-      if (closed && !stopping) await ctx.newSession({ setup: async manager => { manager.appendCustomEntry(binding, { name: a.name }); } });
+      if (closed && !stopping) await ctx.newSession({ setup: async manager => { manager.appendCustomEntry(BINDING, { name: a.name }); } });
       else status(ctx);
       if (failure) throw failure;
       return;
     }
-    const named = /^profile\s+(\S+)$/.exec(action)?.[1];
-    if (ctx.mode !== 'tui' && (named || action === 'profile')) {
-      // RPC and SDK hosts (Pi Web) have no picker and may not support ctx.newSession(), so a still-empty session binds in place.
-      const first = `Run /optchat profile ${named ?? '<name>'} as the first message of a new session, or start Pi with --optchat-profile <name>.`;
-      if (!named || active || remote || joined || ctx.sessionManager.getEntries().some(e => e.type === 'message' || e.type === 'custom_message')) throw new Error(first);
-      // As with a requested profile: one that fails to open blocks prompts instead of running without memory.
-      try { await openProfile(named, ctx); } catch (error) { fault = errorText(error); throw error; }
-      pi.appendEntry(binding, { name: named });
-      return;
-    }
-    if (action === 'profile') {
-      if (!ctx.isIdle() || active?.children?.active) throw new Error('Finish or stop active work before switching profiles.');
-      const selected = await chooseProfile(ctx);
-      if (!selected || selected === active?.name) return;
-      await ctx.newSession({ setup: async manager => { manager.appendCustomEntry(binding, { name: selected }); } });
-      return;
-    }
     if (action === 'settings') {
       const a = required();
-      if (ctx.mode !== 'tui') throw new Error('/optchat settings requires interactive Pi. Edit config.json in the profile directory instead.');
+      if (ctx.mode !== 'tui') throw new Error('/optchat settings requires interactive Pi. Edit config.json in the chat directory instead.');
       return showSettings(ctx, settingsOptions(ctx, a));
     }
     if (action === 'model') return pickModel(ctx, 'compactor');
@@ -923,30 +776,10 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
       if (ctx.hasUI) execFile(isWindows ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open', [file], error => { if (error && (!isWindows || error.code === 'ENOENT')) ctx.ui.notify(`Open ${file}`, 'info'); });
       ctx.ui.notify(file, 'info'); return;
     }
-    const validActions = subagentsEnabled ? 'profile|settings|model|agents|usage|activity|instructions|browse|import' : 'profile|settings|model|usage|activity|instructions|browse|import';
+    const validActions = optchatCompletions.join('|');
     if (action) throw new Error(`Use /optchat [${validActions}].`);
   };
-  if (connectedWindowsEnabled) {
-    pi.registerCommand('complete', { description: 'End this connected conversation and hand off to the main agent', handler: async (_args, ctx) => {
-      if (!remote) { ctx.ui.notify('/complete is for connected subagent windows.', 'info'); return; }
-      try { await remote.complete(); } catch (error) { ctx.ui.notify(errorText(error), 'error'); }
-    } });
-    pi.registerCommand('tell-main', { description: 'Send a message to the main agent from this connected window', handler: async (args, ctx) => {
-      if (!remote) { ctx.ui.notify('/tell-main is for connected subagent windows.', 'info'); return; }
-      try { await remote.tell(args); } catch (error) { ctx.ui.notify(errorText(error), 'error'); }
-    } });
-  }
-  pi.registerCommand('fold', {
-    description: 'Immediately fold the active conversation window into OptChat memory',
-    handler: async (_args, ctx) => {
-      if (!active) { ctx.ui.notify('OptChat is not active in this session.', 'info'); return; }
-      await foldNow(ctx);
-    },
-  });
-  const optchatCompletions = subagentsEnabled
-    ? ['profile', 'settings', 'model', 'agents', 'agents model', 'usage', 'activity', 'instructions', 'browse', 'import']
-    : ['profile', 'settings', 'model', 'usage', 'activity', 'instructions', 'browse', 'import'];
-  pi.registerCommand('optchat', { description: subagentsEnabled ? 'OptChat profiles, settings, models, agents, instructions, memory browser, and imports' : 'OptChat profiles, settings, models, instructions, memory browser, and imports',
+  pi.registerCommand('optchat', { description: `Chat memory settings, models, ${subagentsEnabled ? 'agents, ' : ''}instructions, memory browser, and imports`,
     getArgumentCompletions: prefix => optchatCompletions.filter(s => s.startsWith(prefix)).map(value => ({ value, label: value })),
     handler: async (args, ctx) => { try { await command(args, ctx); } catch (error) { ctx.ui.notify(errorText(error), 'error'); } },
   });

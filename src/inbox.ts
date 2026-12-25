@@ -14,8 +14,8 @@ import { resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
 import { OPTCHAT_COMPACTING_EVENT, parseCompactingEvent } from "./activity.ts";
-import { AUTO_MEMORY_PROFILE } from "./memory-prompts.ts";
-import { resolveMemoryHome } from "./config.ts";
+import { MAIN_CHAT } from "./memory-prompts.ts";
+import { chatPath, resolveMemoryHome } from "./config.ts";
 
 const INBOX_MESSAGE_TYPE = "ypi-inbox";
 const NOTE_SUFFIX = ".md";
@@ -33,7 +33,7 @@ const NOTIFY_HELP = [
 ].join("\n");
 
 function inboxDir(memoryHome: string): string {
-  return resolve(memoryHome, "profiles", AUTO_MEMORY_PROFILE, "inbox");
+  return resolve(chatPath(memoryHome, MAIN_CHAT), "inbox");
 }
 
 export function runNotifyCli(argv: readonly string[], env: NodeJS.ProcessEnv = process.env) {

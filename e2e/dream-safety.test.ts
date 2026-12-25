@@ -42,7 +42,7 @@ interface Sandbox {
   readonly dir: string;
   readonly memoryHome: string;
   readonly agentDir: string;
-  readonly profileDir: string;
+  readonly chatDir: string;
   readonly memoryDir: string;
 }
 
@@ -62,14 +62,14 @@ function createSandbox(t: TestContext, notes: Readonly<Record<string, string>>):
   });
   const memoryHome = join(dir, "memory-home");
   const agentDir = join(dir, "agent");
-  const profileDir = join(memoryHome, "profiles", "main");
-  const memoryDir = join(profileDir, "memory");
+  const chatDir = join(memoryHome, "profiles", "main");
+  const memoryDir = join(chatDir, "memory");
   mkdirSync(agentDir, { recursive: true });
   mkdirSync(memoryDir, { recursive: true });
-  writeHistory(profileDir, ["remember the violet teapot", "thanks"], new Date());
-  writeFileSync(join(profileDir, "AGENTS.md"), "Keep replies short.\n");
+  writeHistory(chatDir, ["remember the violet teapot", "thanks"], new Date());
+  writeFileSync(join(chatDir, "AGENTS.md"), "Keep replies short.\n");
   for (const [name, text] of Object.entries(notes)) writeFileSync(join(memoryDir, name), text);
-  return { dir, memoryHome, agentDir, profileDir, memoryDir };
+  return { dir, memoryHome, agentDir, chatDir, memoryDir };
 }
 
 function streamChunk(delta: object, finishReason: string | null): string {
@@ -248,7 +248,7 @@ void test("a real dream session only gets the scoped tools, and its edits reach 
   assert.match(JSON.stringify(toolResults[0]), /0\+1\|user: remember the violet teapot/u);
   assert.match(JSON.stringify(toolResults[1]), /Permission denied/u);
   assert.deepEqual(readNotes(sandbox), { "topic.md": "teapot\n" });
-  assert.equal(loadDreamState(sandbox.profileDir).lastMessageId, 1);
+  assert.equal(loadDreamState(sandbox.chatDir).lastMessageId, 1);
 });
 
 void test("a dream cut off by the output limit or the turn limit changes nothing", async (t) => {
@@ -273,7 +273,7 @@ void test("a dream cut off by the output limit or the turn limit changes nothing
     assert.match(output, error);
     assert.equal(requests.length, 2);
     assert.deepEqual(readNotes(sandbox), { "topic.md": "important\n" });
-    assert.equal(loadDreamState(sandbox.profileDir).lastMessageId, undefined);
+    assert.equal(loadDreamState(sandbox.chatDir).lastMessageId, undefined);
   }
 });
 
@@ -302,7 +302,7 @@ void test("a dream that lost its lock changes no note and leaves the newer dream
     assert.deepEqual(blocked, { status: "skipped", reason: "already_running" });
 
     writeFileSync(
-      dreamLockPath(sandbox.profileDir),
+      dreamLockPath(sandbox.chatDir),
       JSON.stringify({ pid: process.pid, startedAt: "2020-01-01T00:00:00Z", runId: staging.runId }),
     );
     newer = await dreamWith(sandbox, (input) => {
@@ -313,13 +313,10 @@ void test("a dream that lost its lock changes no note and leaves the newer dream
   assert.equal(newer?.status, "ok");
   assert.equal(older.status, "failed");
   assert.deepEqual(readNotes(sandbox), { "topic.md": "newer dream\n" });
-  assert.equal(
-    readFileSync(join(sandbox.profileDir, "AGENTS.md"), "utf8"),
-    "Keep replies short.\n",
-  );
-  assert.equal(loadDreamState(sandbox.profileDir).lastStatus, "ok");
-  assert.equal(loadDreamState(sandbox.profileDir).lastMessageId, 1);
-  const lock = acquireDreamLock(sandbox.profileDir, "after");
+  assert.equal(readFileSync(join(sandbox.chatDir, "AGENTS.md"), "utf8"), "Keep replies short.\n");
+  assert.equal(loadDreamState(sandbox.chatDir).lastStatus, "ok");
+  assert.equal(loadDreamState(sandbox.chatDir).lastMessageId, 1);
+  const lock = acquireDreamLock(sandbox.chatDir, "after");
   assert.ok(lock !== undefined);
   lock.release();
 });
@@ -354,7 +351,7 @@ void test("a note is only removed once everything it was folded into has landed"
     "combined.md": "written by the user meanwhile\n",
     "topic.md": "important\n",
   });
-  assert.equal(loadDreamState(sandbox.profileDir).lastMessageId, undefined);
+  assert.equal(loadDreamState(sandbox.chatDir).lastMessageId, undefined);
 });
 
 void test("a merge that fails halfway puts every note back", async (t) => {
@@ -381,11 +378,11 @@ void test("a merge that fails halfway puts every note back", async (t) => {
 void test("a dream reviews a replaced chat history from the right place and refuses a missing one", async (t) => {
   const sandbox = createSandbox(t, {});
   const generation = "memories/077b2980-2d18-4157-9b0f-8585f7a84804";
-  const pointer = join(sandbox.profileDir, "active-memory.json");
+  const pointer = join(sandbox.chatDir, "active-memory.json");
   let prompt = "";
-  mkdirSync(join(sandbox.profileDir, "dream"));
+  mkdirSync(join(sandbox.chatDir, "dream"));
   writeFileSync(
-    join(sandbox.profileDir, "dream", "state.json"),
+    join(sandbox.chatDir, "dream", "state.json"),
     JSON.stringify({ lastDreamDate: "2020-01-01", lastMessageId: 0, consecutiveFailures: 0 }),
   );
   const first = await dreamWith(sandbox, (input) => {
@@ -399,7 +396,7 @@ void test("a dream reviews a replaced chat history from the right place and refu
   assert.equal(missing.status, "failed");
   assert.match(missing.error, /Active memory generation is missing/u);
 
-  const rebuilt = join(sandbox.profileDir, generation);
+  const rebuilt = join(sandbox.chatDir, generation);
   writeHistory(rebuilt, ["a", "b", "c", "d"], new Date(Date.now() + 60_000));
   const afterRebuild = await dreamWith(sandbox, (input) => {
     ({ prompt } = input);

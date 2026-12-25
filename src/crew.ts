@@ -17,9 +17,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
-import { SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
-import { sessionProfileName } from "./config.ts";
+import { customSessionDir } from "./chats.ts";
 
 const CREW_TAB = "crew";
 const CELL_ASPECT = 2.2;
@@ -127,15 +127,8 @@ function workerArgs(job: Job): string[] {
   return ["--session-id", job.sessionId, "--name", job.name, ...model, "--"];
 }
 
-const ownProfile = (job: Job): string => sessionProfileName(job.sessionId);
-
 function sessionFile(job: Job): string | undefined {
-  const override = process.env["PI_CODING_AGENT_SESSION_DIR"]?.trim();
-  const dir =
-    override !== undefined && override.length > 0
-      ? override
-      : SettingsManager.create(job.cwd).getSessionDir();
-  return SessionManager.findById(job.cwd, job.sessionId, dir);
+  return SessionManager.findById(job.cwd, job.sessionId, customSessionDir(job.cwd, process.env));
 }
 
 interface Answer {
@@ -194,7 +187,6 @@ function workerScript(job: Job, dir: string): string {
   const finish = (code: string): string =>
     `printf %s ${code} > ${partial}; mv ${partial} ${quote(join(dir, "exit"))}`;
   return [
-    `export YPI_OPTCHAT_PROFILE=${quote(ownProfile(job))}`,
     `trap ${quote(`${finish("129")}; exit 129`)} HUP TERM`,
     `${command} "$(cat ${quote(join(dir, "task.md"))})"`,
     finish("$?"),
@@ -210,9 +202,7 @@ async function runInHerdr(job: Job, workspace: string): Promise<number> {
     const pane = withLayoutLock(() => openPane(workspace, job.cwd));
     herdr("pane", "rename", pane, job.name);
     herdr("pane", "run", pane, `exec sh ${quote(join(dir, "run.sh"))}`);
-    process.stdout.write(
-      `${job.name} is working in Herdr pane ${pane} (session ${job.sessionId}).\n`,
-    );
+    process.stdout.write(`${job.name} is working in Herdr pane ${pane} (chat ${job.sessionId}).\n`);
     return await waitForExit(dir, pane);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -223,7 +213,6 @@ function runHeadless(job: Job): number {
   const bin = resolve(import.meta.dirname, "bin.ts");
   const result = spawnSync(process.execPath, [bin, "-p", ...workerArgs(job), job.task], {
     cwd: job.cwd,
-    env: { ...process.env, YPI_OPTCHAT_PROFILE: ownProfile(job) },
     stdio: ["ignore", "ignore", "inherit"],
   });
   return result.status ?? 1;
@@ -263,6 +252,6 @@ export async function runSpawnCli(argv: readonly string[]): Promise<number> {
   if (answer.text.length > 0) process.stdout.write(`\n${answer.text}\n`);
   const problem = answer.problem ?? (code === 0 ? undefined : `exit ${code}`);
   if (problem === undefined) return 0;
-  process.stderr.write(`${job.name} stopped early: ${problem} (session ${job.sessionId}).\n`);
+  process.stderr.write(`${job.name} stopped early: ${problem} (chat ${job.sessionId}).\n`);
   return code === 0 ? 1 : code;
 }

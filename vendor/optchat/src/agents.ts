@@ -18,7 +18,7 @@ import { Type, type Static } from 'typebox';
 import { result } from './tools.ts';
 import type { HandoffEvidence } from './handoff.ts';
 import { DEFAULT_SETTINGS, type Settings } from './settings.ts';
-import { THINKING } from './profiles.ts';
+import { THINKING } from './chats.ts';
 
 export interface LiveRun {
   session: AgentSession; info: RunInfo; updated: number; streaming?: AgentMessage;
@@ -47,11 +47,11 @@ interface Options { recoverHistory?: boolean; parentSession?: string; usage?: Us
   builtins?: () => Iterable<string>;
   /** Journals the reports a main-agent spawn has so far while its other children still run (none: the batch was delivered), so a crash cannot lose them. */
   hold?: (batch: string, texts: string[]) => void;
-  /** Read on every spawn, so a changed profile setting applies to the next one. Missing settings take their defaults. */
+  /** Read on every spawn, so a changed chat setting applies to the next one. Missing settings take their defaults. */
   settings?: () => Partial<Settings>;
   summarizeHandoff?: (run: RunInfo, messages: AgentMessage[], descendants?: HandoffEvidence[]) => Promise<string> }
 
-// Subagents load the user's installed extensions, except any copy of OptChat itself: they get memory tools directly and must not open a profile.
+// Subagents load the user's installed extensions, except any copy of OptChat itself: they get memory tools directly and must not open a chat.
 const packageName = (path: string): string | undefined => {
   for (let dir = dirname(path); dir !== dirname(dir); dir = dirname(dir)) {
     const manifest = join(dir, 'package.json');
@@ -66,14 +66,14 @@ const packageName = (path: string): string | undefined => {
 export const taskDirectory = (cwd: string, path = '.', windows = process.platform === 'win32') =>
   resolve(cwd, path.replace(windows ? /^~(?=$|[\\/])/ : /^~(?=$|\/)/, homedir()));
 const CWD_DOC = 'Project directory the subagent works in (~ allowed); its AGENTS.md files load from there. Defaults to your current directory.';
-/** The spawn tools' tasks. What a task leaves out of model and thinking is the profile's subagent choice. */
+/** The spawn tools' tasks. What a task leaves out of model and thinking is the chat's subagent choice. */
 export const TASKS = Type.Array(Type.Object({ task: Type.String(), cwd: Type.Optional(Type.String({ description: CWD_DOC })),
-  model: Type.Optional(Type.String({ description: 'Leave unset for the profile\'s subagent model (named in your instructions). Set only when the user asks for a model, as provider/id from models().' })),
-  thinking: Type.Optional(StringEnum(THINKING, { description: 'Leave unset for the profile\'s subagent level. Set only when the user asks for one.' })) }), { minItems: 1 });
+  model: Type.Optional(Type.String({ description: 'Leave unset for the chat\'s subagent model (named in your instructions). Set only when the user asks for a model, as provider/id from models().' })),
+  thinking: Type.Optional(StringEnum(THINKING, { description: 'Leave unset for the chat\'s subagent level. Set only when the user asks for one.' })) }), { minItems: 1 });
 export type Task = Static<typeof TASKS>[number];
 /** The tool beside spawn that lists what a task's `model` may be. */
 export const modelsTool = (children: () => Children) => ({ name: 'models', label: 'List models',
-  description: 'The models a spawn task may name, as provider/id, with the profile\'s subagent default marked. provider narrows the list to one provider.',
+  description: 'The models a spawn task may name, as provider/id, with the chat\'s subagent default marked. provider narrows the list to one provider.',
   parameters: Type.Object({ provider: Type.Optional(Type.String()) }),
   execute: async (_id: string, args: { provider?: string }) => result(children().models(args.provider)) });
 const isOptchat = (path: string) => packageName(path) === 'pi-optchat';
@@ -141,8 +141,8 @@ export class Children {
   constructor(private readonly memory: Memory, private readonly registry: ModelRegistry,
     private readonly choice: () => ModelChoice, private readonly instructions: () => string,
     private readonly report: (text: string, options?: { once?: boolean; count?: number }) => Promise<void>, private readonly warn: (text: string) => void,
-    private readonly profileDirectory = memory.directory, private readonly options: Options = {}) {
-    this.history = new RunHistory(profileDirectory, options.recoverHistory !== false);
+    private readonly chatDirectory = memory.directory, private readonly options: Options = {}) {
+    this.history = new RunHistory(chatDirectory, options.recoverHistory !== false);
     for (const warning of this.history.warnings) warn(warning);
     for (const run of this.history.records.values()) {
       if (!run.sessionFile || !options.usage) continue;
@@ -155,13 +155,13 @@ export class Children {
   private get settings(): Settings { return { ...DEFAULT_SETTINGS, ...this.options.settings?.() }; }
   private full(extra: number) { return this.running.size + this.launching + extra > this.settings.maxAgents; }
   /** A model named `provider/id`, as runs record it. */
-  /** The models a task may name, one `provider/id` per line: every model Pi is logged in to, the profile's subagent choice marked. */
+  /** The models a task may name, one `provider/id` per line: every model Pi is logged in to, the chat's subagent choice marked. */
   models(provider?: string) {
-    const profile = this.choice(), fallback = `${profile.provider}/${profile.model}`;
+    const chat = this.choice(), fallback = `${chat.provider}/${chat.model}`;
     const available = this.registry.getAvailable();
     const names = available.filter(m => !provider || m.provider === provider).map(m => `${m.provider}/${m.id}`).sort();
     if (!names.length) throw new Error(provider ? `No models for provider ${provider}. Providers: ${[...new Set(available.map(m => m.provider))].sort().join(', ') || 'none'}.` : 'No models available.');
-    return names.map(name => name === fallback ? `${name}  (subagent default, thinking ${profile.thinking})` : name).join('\n');
+    return names.map(name => name === fallback ? `${name}  (subagent default, thinking ${chat.thinking})` : name).join('\n');
   }
   private find(name: string) { const slash = name.indexOf('/'); return slash > 0 ? this.registry.find(name.slice(0, slash), name.slice(slash + 1)) : undefined; }
   get ids() { return [...this.running.keys()]; }
@@ -231,14 +231,14 @@ export class Children {
   }
   private async launch(tasks: Task[], cwd: string, signal: AbortSignal | undefined, parentId: string | undefined, connected = false) {
     for (const directory of tasks.map(t => taskDirectory(cwd, t.cwd))) if (!existsSync(directory) || !statSync(directory).isDirectory()) throw new Error(`No such directory: ${directory}`);
-    const profile = this.choice();
+    const chat = this.choice();
     const runs = tasks.map(task => {
-      const name = task.model ?? `${profile.provider}/${profile.model}`, model = this.find(name);
+      const name = task.model ?? `${chat.provider}/${chat.model}`, model = this.find(name);
       // Like Pi's own setModel: a named model needs auth, so a guess at a provider the user isn't logged in to fails here, not in the child.
       if (!model || task.model && !this.registry.hasConfiguredAuth(model)) throw new Error(`Subagent model unavailable: ${name}. Models you can use: ${this.registry.getAvailable().map(m => `${m.provider}/${m.id}`).join(', ') || 'none'}.`);
-      return { ...task, model, thinking: task.thinking ?? profile.thinking };
+      return { ...task, model, thinking: task.thinking ?? chat.thinking };
     });
-    if (this.closing) throw new Error('Profile is closing.');
+    if (this.closing) throw new Error('Chat is closing.');
     this.settling++;
     try { await this.memory.settle(signal); } finally { this.settling--; }
     const parent = parentId ? this.running.get(parentId) : undefined;
@@ -246,9 +246,9 @@ export class Children {
     if (parentId && (!parent || parent.info.state !== 'running')) throw new Error('The parent is no longer running.');
     const depth = parent ? parent.info.depth + 1 : 1;
     const { subagentLevels, maxAgents, groupReports } = this.settings;
-    if (depth > subagentLevels) throw new Error(`Delegation depth limit reached: this profile allows ${subagentLevels} level${subagentLevels === 1 ? '' : 's'} of subagents.`);
-    if (this.closing) throw new Error('Profile is closing.');
-    if (this.full(tasks.length)) throw new Error(`Profile limit: at most ${maxAgents} active agents, including parents and descendants. Reduce the batch or continue without delegating.`);
+    if (depth > subagentLevels) throw new Error(`Delegation depth limit reached: this chat allows ${subagentLevels} level${subagentLevels === 1 ? '' : 's'} of subagents.`);
+    if (this.closing) throw new Error('Chat is closing.');
+    if (this.full(tasks.length)) throw new Error(`Chat limit: at most ${maxAgents} active agents, including parents and descendants. Reduce the batch or continue without delegating.`);
     const view = this.memory.render();
     const launched = await this.track(this.launchBatch({ tasks: runs, cwd, depth, parentId, connected, signal, cancelled }));
     // Grouped, the last child of this spawn to finish delivers every report; otherwise each reports on its own.
@@ -267,7 +267,7 @@ export class Children {
     this.changed();
     return { ids: launched.map(c => c.info.id), grouped: batch !== undefined };
   }
-  /** close() waits for launches, so shutdown never unlocks the profile under a child that is still opening. */
+  /** close() waits for launches, so shutdown never unlocks the chat under a child that is still opening. */
   private track<T>(launch: Promise<T>) {
     this.launches.add(launch);
     const done = () => { this.launches.delete(launch); };
@@ -282,10 +282,10 @@ export class Children {
     try {
       for (const task of tasks) {
         signal?.throwIfAborted();
-        if (cancelled()) throw new Error('Parent or profile is stopping.');
+        if (cancelled()) throw new Error('Parent or chat is stopping.');
         const id = randomUUID().slice(0, 8), directory = taskDirectory(cwd, task.cwd);
         const session = await this.open({ id, directory, depth, parentId, connected, model: task.model, thinking: task.thinking,
-          sessionManager: SessionManager.create(directory, join(this.profileDirectory, 'runs')) });
+          sessionManager: SessionManager.create(directory, join(this.chatDirectory, 'runs')) });
         const info: RunInfo = { id, task: task.task, cwd: directory, model: `${task.model.provider}/${task.model.id}`, thinking: session.thinkingLevel,
           parentSession: this.options.parentSession ?? '', parentId, depth, sessionFile: session.sessionFile, started: Date.now(), state: 'running', guidance: [], ...(connected ? { connected: true } : {}) };
         const live: LiveRun = { session, info, updated: Date.now(), tools: new Map(), pendingReports: [], pendingGuidance: [] };
@@ -293,7 +293,7 @@ export class Children {
         this.launching--; reserved--;
         session.subscribe(event => this.observe(live, event));
         signal?.throwIfAborted();
-        if (cancelled()) throw new Error('Parent or profile is stopping.');
+        if (cancelled()) throw new Error('Parent or chat is stopping.');
       }
     } catch (error) {
       for (const child of launched) {
@@ -349,7 +349,7 @@ export class Children {
     return session;
   }
   private delegationTools(parentId: string, cwd: string, levels: number, maxAgents: number) {
-    return [{ name: 'spawn', label: 'Delegate task', description: `Delegate parts of your task. Results arrive automatically after this run; never poll or sleep waiting. models() lists the ids a task's model may name. Maximum depth ${levels} and ${maxAgents} active agents per profile.`,
+    return [{ name: 'spawn', label: 'Delegate task', description: `Delegate parts of your task. Results arrive automatically after this run; never poll or sleep waiting. models() lists the ids a task's model may name. Maximum depth ${levels} and ${maxAgents} active agents per chat.`,
       parameters: Type.Object({ tasks: TASKS }),
       execute: async (_id: string, args: { tasks: Task[] }, signal?: AbortSignal) => result(await this.start(args.tasks, cwd, signal, parentId)),
     }, { name: 'tell', label: 'Guide child', description: 'Send guidance to one of your direct children. A finished child is resumed with its earlier conversation, and its new report arrives automatically.',
@@ -594,8 +594,8 @@ export class Children {
       throw new Error(parent && ['running', 'waiting', 'paused'].includes(parent.info.state) ? `Only ${id}'s parent ${run.parentId} can resume it. Ask ${run.parentId} with tell.`
         : `Only ${id}'s parent ${run.parentId} can resume it, and that parent is no longer running. Resume ${run.parentId} instead, or spawn a new subagent.`);
     }
-    if (this.closing) throw new Error('Profile is closing.');
-    if (this.full(1)) throw new Error(`Profile limit: at most ${this.settings.maxAgents} active agents, including parents and descendants. ${id} can be resumed when one finishes.`);
+    if (this.closing) throw new Error('Chat is closing.');
+    if (this.full(1)) throw new Error(`Chat limit: at most ${this.settings.maxAgents} active agents, including parents and descendants. ${id} can be resumed when one finishes.`);
     let manager: SessionManager | undefined;
     try { if (run.sessionFile && existsSync(run.sessionFile)) manager = SessionManager.open(run.sessionFile); } catch { manager = undefined; }
     if (!manager?.getEntries().some(e => e.type === 'message')) throw new Error(`The saved transcript of ${id} is missing or unreadable, so it cannot be resumed. Spawn a fresh subagent and give it the context it needs.`);
@@ -610,7 +610,7 @@ export class Children {
       // stop() cannot see this child until it is registered, so a parent stopped meanwhile must cancel it here.
       const parent = run.parentId ? this.running.get(run.parentId) : undefined;
       if (this.closing || run.parentId && (!parent || !['running', 'waiting', 'paused'].includes(parent.info.state))) {
-        await this.shutdown(session); this.dispose(session); throw new Error('Parent or profile is stopping.');
+        await this.shutdown(session); this.dispose(session); throw new Error('Parent or chat is stopping.');
       }
       // The finished record stays untouched (and resumable) unless the new one is saved.
       const { ended: _ended, cutOff: _cutOff, ...rest } = run;
@@ -699,7 +699,7 @@ export class Children {
       }
       const source = evidence.map(({ run: record, transcriptError }) => {
         const location = record.sessionFile && existsSync(record.sessionFile) ? `Full transcript: ${record.sessionFile}`
-          : `No transcript available. Run metadata: ${join(this.profileDirectory, 'runs', `${record.id}.optchat.json`)}`;
+          : `No transcript available. Run metadata: ${join(this.chatDirectory, 'runs', `${record.id}.optchat.json`)}`;
         return `[${record.id}] ${record.state}${record.parentId ? ` · parent ${record.parentId}` : ''}\n${location}${transcriptError ? `\nTranscript read failed: ${transcriptError}` : ''}`;
       }).join('\n');
       handoff.text = `[${run.id}] Connected conversation ${handoff.reason === 'complete' ? 'completed by user' : `interrupted (${handoff.reason})`}. This describes the conversation ending, not proof that every task succeeded.\n${summary}\n${source}\n\n${fullChat(run.id)}`;

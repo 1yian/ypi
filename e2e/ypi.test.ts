@@ -698,7 +698,7 @@ void test("Pi isolated extension loading hides all tool calls in calm mode, sail
     const joinedNormalTool = normalToolLines.join("\n");
     assert.ok(joinedNormalTool.includes("bash"));
     assert.ok(joinedNormalTool.includes("echo hello"));
-    assert.equal(joinedNormalTool.includes("world"), false, "successful output stays folded away");
+    assert.equal(joinedNormalTool.includes("world"), false, "successful output stays out of sight");
 
     const calmCommand = runner.getCommand("calm");
     assert.ok(calmCommand !== undefined);
@@ -911,7 +911,7 @@ void test("Pi isolated extension loading hides all tool calls in calm mode, sail
   }
 });
 
-void test("Pi OptChat extension disables subagents, inspector bar, and noisy status while keeping fold memory", async () => {
+void test("Pi OptChat extension disables subagents, inspector bar, and noisy status while keeping its memory", async () => {
   const dir = join("/tmp", `ypi-oc-${Date.now().toString(36)}`);
   const agentDir = join(dir, "a");
   mkdirSync(agentDir, { recursive: true });
@@ -1023,7 +1023,7 @@ void test("Pi OptChat extension disables subagents, inspector bar, and noisy sta
 
     assert.equal(runner.getCommand("complete"), undefined);
     assert.equal(runner.getCommand("tell-main"), undefined);
-    assert.ok(runner.getCommand("fold") !== undefined);
+    assert.equal(runner.getCommand("fold"), undefined, "/compact is the only one");
     assert.ok(runner.getCommand("optchat") !== undefined);
     assert.equal(runner.getShortcuts({}).size, 0, "inspector shortcut must not be bound");
 
@@ -1085,27 +1085,24 @@ void test("Pi OptChat extension disables subagents, inspector bar, and noisy sta
   }
 });
 
-void test("loadOptChatConfig defaults OptChat on with tier/compact folding at the model context limit and supports overrides and opt-out", () => {
+void test("loadOptChatConfig defaults OptChat on, compacting with tier/compact at the model context limit and supports overrides and opt-out", () => {
   const dir = join(tmpdir(), `ypi-e2e-${Date.now()}`);
   const agentDir = join(dir, "agent");
   mkdirSync(agentDir, { recursive: true });
   try {
     const defaults = loadOptChatConfig(dir, undefined, { PI_CODING_AGENT_DIR: agentDir });
     assert.ok(defaults !== undefined);
-    assert.equal(defaults.profile, undefined);
+    assert.equal(defaults.chat, undefined);
     assert.equal(defaults.compactorProvider, "tier");
     assert.equal(defaults.compactorModel, "compact");
     assert.equal(defaults.thinking, "low");
-    assert.equal(defaults.foldTokens, Infinity);
-    assert.equal(defaults.foldOnCacheExpiry, true);
+    assert.equal(defaults.compactTokens, Infinity);
+    assert.equal(defaults.compactOnCacheExpiry, true);
 
-    assert.equal(
-      loadOptChatConfig(dir, undefined, {
-        PI_CODING_AGENT_DIR: agentDir,
-        YPI_OPTCHAT_PROFILE: "work",
-      })?.profile,
-      "work",
-    );
+    for (const name of ["YPI_CHAT", "YPI_OPTCHAT_PROFILE"]) {
+      const env = { PI_CODING_AGENT_DIR: agentDir, [name]: "work" };
+      assert.equal(loadOptChatConfig(dir, undefined, env)?.chat, "work");
+    }
 
     assert.equal(
       loadOptChatConfig(dir, undefined, { PI_CODING_AGENT_DIR: agentDir, YPI_OPTCHAT: "0" }),
@@ -1128,13 +1125,31 @@ void test("loadOptChatConfig defaults OptChat on with tier/compact folding at th
       }),
     );
 
+    const former = loadOptChatConfig(dir, configPath, { PI_CODING_AGENT_DIR: agentDir });
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        memoryHome: join(dir, "mem"),
+        chat: "assistant",
+        mode: "compact",
+        compactTokens: 150_000,
+        compactOnCacheExpiry: true,
+      }),
+    );
     const resolved = loadOptChatConfig(dir, configPath, { PI_CODING_AGENT_DIR: agentDir });
+    assert.deepEqual(former, resolved, "a config written with the former names still works");
     assert.ok(resolved !== undefined);
-    assert.equal(resolved.profile, "assistant");
+    assert.equal(resolved.chat, "assistant");
     assert.equal(resolved.compactorProvider, "tier");
     assert.equal(resolved.compactorModel, "compact");
-    assert.equal(resolved.foldTokens, 150_000);
-    assert.equal(resolved.foldOnCacheExpiry, true);
+    assert.equal(resolved.compactTokens, 150_000);
+    assert.equal(resolved.compactOnCacheExpiry, true);
+
+    writeFileSync(configPath, JSON.stringify({ foldTokens: 1, compactTokens: 2 }));
+    assert.throws(
+      () => loadOptChatConfig(dir, configPath, { PI_CODING_AGENT_DIR: agentDir }),
+      /sets both "foldTokens" and "compactTokens"/u,
+    );
 
     writeFileSync(configPath, JSON.stringify({ enabled: false }));
     assert.equal(loadOptChatConfig(dir, configPath, { PI_CODING_AGENT_DIR: agentDir }), undefined);
@@ -1407,7 +1422,7 @@ async function createOptChatHarness(
   agentDir: string,
   sessionManager: SessionManager,
   theme: Theme,
-  flagProfile?: string,
+  chat?: string,
 ): Promise<OptChatHarness> {
   const eventBus = createEventBus();
   const loaded = await discoverAndLoadExtensions(
@@ -1417,8 +1432,8 @@ async function createOptChatHarness(
     eventBus,
   );
   assert.deepEqual(loaded.errors, []);
-  if (flagProfile !== undefined) {
-    loaded.runtime.flagValues.set("optchat-profile", flagProfile);
+  if (chat !== undefined) {
+    loaded.runtime.flagValues.set("chat", chat);
   }
 
   const modelRuntime = await ModelRuntime.create({
@@ -1565,7 +1580,7 @@ async function assertRemembers(harness: OptChatHarness, messages: number): Promi
   await assert.rejects(harness.zoom(messages, 1), /No line/u);
 }
 
-void test("Pi /tree rewind, /fork isolation, and named-profile pre-session history stay synced with OptChat memory", async () => {
+void test("Pi /tree rewind, /fork isolation, and named-chat earlier history stay synced with OptChat memory", async () => {
   const dir = join("/tmp", `ypi-rw-${Date.now().toString(36)}`);
   const agentDir = join(dir, "a");
   const sessionsDir = join(dir, "s");
@@ -1591,9 +1606,9 @@ void test("Pi /tree rewind, /fork isolation, and named-profile pre-session histo
           readonly reason: "fork";
           readonly previousSessionFile?: string;
         },
-    flagProfile?: string,
+    chat?: string,
   ): Promise<OptChatHarness> => {
-    const h = await createOptChatHarness(dir, agentDir, sessionManager, theme, flagProfile);
+    const h = await createOptChatHarness(dir, agentDir, sessionManager, theme, chat);
     activeHarnesses.add(h);
     await h.runner.emit(event);
     return h;
@@ -1720,6 +1735,8 @@ void test("Pi /tree rewind, /fork isolation, and named-profile pre-session histo
       reason: "resume",
     });
     await assertRemembers(h1Resumed, 4);
+    const shown = JSON.stringify(s1Resumed.getBranch());
+    assert.ok(shown.includes("beta-prompt") && !shown.includes("delta-prompt"));
     const z2Resumed = await h1Resumed.zoom(2, 1);
     assert.ok(z2Resumed.includes("beta-prompt"));
     await stopHarness(h1Resumed);
@@ -1730,27 +1747,35 @@ void test("Pi /tree rewind, /fork isolation, and named-profile pre-session histo
       JSON.stringify({
         enabled: true,
         memoryHome: join(dir, "named-mem"),
-        profile: "jarvis",
-        mode: "fold",
-        foldTokens: 256_000,
+        compactTokens: 256_000,
       }),
     );
     process.env["YPI_OPTCHAT_CONFIG"] = namedConfigPath;
 
     const priorSession = SessionManager.create(dir, sessionsDir);
-    const priorHarness = await startHarness(priorSession, theme, {
-      type: "session_start",
-      reason: "startup",
-    });
+    const priorHarness = await startHarness(
+      priorSession,
+      theme,
+      {
+        type: "session_start",
+        reason: "startup",
+      },
+      "jarvis",
+    );
     await priorHarness.runTurn("prior-session-q", "prior-session-a");
     await assertRemembers(priorHarness, 2);
     await stopHarness(priorHarness);
 
     const nextSession = SessionManager.create(dir, sessionsDir);
-    const nextHarness = await startHarness(nextSession, theme, {
-      type: "session_start",
-      reason: "startup",
-    });
+    const nextHarness = await startHarness(
+      nextSession,
+      theme,
+      {
+        type: "session_start",
+        reason: "startup",
+      },
+      "jarvis",
+    );
     await assertRemembers(nextHarness, 2);
 
     const nt1 = await nextHarness.runTurn("current-q1", "current-a1");
@@ -1857,15 +1882,15 @@ void test("tier menu creates, describes, and edits a tier by clicking what is on
 
 void test("a memory listed in a dream opens on click and offers editing", () => {
   const dir = mkdtempSync(join(tmpdir(), "ypi-dreams-"));
-  const profile = join(dir, "profiles", "main");
-  const note = join(profile, "memory", "style.md");
+  const chatDir = join(dir, "profiles", "main");
+  const note = join(chatDir, "memory", "style.md");
   const previous = process.env["OPTCHAT_HOME"];
   process.env["OPTCHAT_HOME"] = dir;
-  mkdirSync(join(profile, "memory"), { recursive: true });
-  mkdirSync(join(profile, "dream", "runs"), { recursive: true });
+  mkdirSync(join(chatDir, "memory"), { recursive: true });
+  mkdirSync(join(chatDir, "dream", "runs"), { recursive: true });
   writeFileSync(note, "---\nname: Writing style\ntype: user\n---\n\nLead with the answer.\n");
   writeFileSync(
-    join(profile, "dream", "runs", "2026-01-02T09-00-00.000Z-aa.json"),
+    join(chatDir, "dream", "runs", "2026-01-02T09-00-00.000Z-aa.json"),
     JSON.stringify({
       runId: "aa",
       profile: "main",

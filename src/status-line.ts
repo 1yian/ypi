@@ -25,7 +25,7 @@ export interface ContextStatus {
 
 export interface StatusLine {
   readonly context: ContextStatus;
-  readonly profile: string | undefined;
+  readonly chat: string | undefined;
   readonly cwd: string;
   readonly dream: "running" | "failed" | undefined;
   readonly notices: readonly string[];
@@ -60,8 +60,8 @@ function cutStart(text: string, width: number): string {
 
 function renderPlace(theme: Theme, status: StatusLine, path: string): string {
   const parts: string[] = [];
-  if (status.profile !== undefined && !status.profile.startsWith("s-")) {
-    parts.push(theme.bold(theme.fg("accent", status.profile)));
+  if (status.chat !== undefined && !status.chat.startsWith("s-")) {
+    parts.push(theme.bold(theme.fg("accent", status.chat)));
   }
   const last = path.lastIndexOf(sep, path.length - 2) + 1;
   parts.push(theme.fg("muted", path.slice(0, last)) + theme.fg("text", path.slice(last)));

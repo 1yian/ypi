@@ -34,7 +34,7 @@ export function pendingImport(dir: string): ImportJob | undefined {
   if (!record(j) || typeof j.id !== 'string' || !/^[a-f0-9-]{36}$/.test(j.id)
     || !['append', 'rebuild'].includes(String(j.mode)) || typeof j.previous !== 'string' || j.target !== `memories/${j.id}`
     || typeof j.created !== 'string' || !['added', 'skipped', 'total', 'inputBytes'].every(k => Number.isSafeInteger(j[k]) && Number(j[k]) >= 0))
-    throw new Error('Invalid import journal. Refusing to change profile memory.');
+    throw new Error('Invalid import journal. Refusing to change chat memory.');
   generationPath(dir, j.previous);
   return { id: j.id, mode: j.mode === 'append' ? 'append' : 'rebuild', previous: j.previous, target: `memories/${j.id}`,
     created: j.created, added: Number(j.added), skipped: Number(j.skipped), total: Number(j.total), inputBytes: Number(j.inputBytes) };
@@ -64,7 +64,7 @@ export function chronological(entries: readonly ImportedEntry[]) {
   }
   return [...groups.values()].sort((a, b) => a.date.localeCompare(b.date)).flatMap(g => g.entries);
 }
-/** Call only while holding the profile lock, after closing its old Memory worker. */
+/** Call only while holding the chat lock, after closing its old Memory worker. */
 export function prepareImport(dir: string, old: Memory, incoming: readonly ImportedEntry[], mode: ImportMode): ImportJob | undefined {
   if (pendingImport(dir)) throw new Error('Resume or discard the pending import first.');
   const { added, skipped } = deduplicate(old.root, incoming);

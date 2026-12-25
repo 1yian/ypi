@@ -1,7 +1,7 @@
 {
   "name": "ypi",
   "version": "0.1.0",
-  "description": "Provider-agnostic Pi harness bundle: pi-tiers, pi-web-access, pi-fff, OptChat fold-mode memory, OpenCode/OMP-inspired TUI, ypi themes, and /calm mode.",
+  "description": "Provider-agnostic Pi harness bundle: pi-tiers, pi-web-access, pi-fff, OptChat memory for named chats, OpenCode/OMP-inspired TUI, ypi themes, and /calm mode.",
   "type": "module",
   "license": "MIT",
   "keywords": [

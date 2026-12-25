@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
+import { chatOwner, drawOnlyRecentMessages } from "./chats.ts";
 import { runSpawnCli } from "./crew.ts";
 import { runDreamCli } from "./dream.ts";
 import { runNotifyCli } from "./inbox.ts";
-import { buildPiLaunchPlan, formatYpiHelp } from "./launch.ts";
+import { buildPiLaunchPlan, formatYpiHelp, type LaunchPlan } from "./launch.ts";
 
 const argv = process.argv.slice(2);
 
@@ -20,11 +21,30 @@ if (argv[0] === "spawn") {
   process.exit(await runSpawnCli(argv.slice(1)));
 }
 
-const plan = buildPiLaunchPlan(argv);
+function fail(message: string): never {
+  process.stderr.write(`ypi: ${message}\n`);
+  process.exit(1);
+}
+
+function planLaunch(): LaunchPlan {
+  try {
+    return buildPiLaunchPlan(argv);
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : String(error));
+  }
+}
+
+const plan = planLaunch();
 
 if (plan.kind === "help") {
   process.stdout.write(`${formatYpiHelp()}\n`);
   process.exit(0);
+}
+
+if (plan.chat !== undefined) {
+  const owner = await chatOwner(plan.chat.dir);
+  if (owner !== undefined) fail(`chat ${plan.chat.name} is already open: ${owner}`);
+  if (plan.chat.file !== undefined) drawOnlyRecentMessages(plan.chat.file);
 }
 
 const child = spawn(plan.piBin, [...plan.args], {

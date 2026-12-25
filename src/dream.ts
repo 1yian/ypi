@@ -12,8 +12,9 @@ import {
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { isAutoMemoryProfile, readMemoryIndex } from "./auto-memory.ts";
+import { isMainChat, readMemoryIndex } from "./auto-memory.ts";
 import {
+  chatPath,
   loadOptChatConfig,
   resolveAgentDir,
   resolveMemoryHome,
@@ -46,7 +47,7 @@ import {
 } from "./dream-store.ts";
 import { createDreamTools } from "./dream-tools.ts";
 import {
-  AUTO_MEMORY_PROFILE,
+  MAIN_CHAT,
   buildDreamPrompt,
   MEMORY_INDEX_MAX_BYTES,
   MEMORY_INDEX_MAX_LINES,
@@ -62,7 +63,7 @@ export interface DreamExecutionInput {
   readonly snapshot: ReadOnlyOptChatSnapshot;
   readonly prompt: string;
   readonly dreamConfig: ResolvedDreamConfig;
-  readonly profileDir: string;
+  readonly chatDir: string;
   readonly agentDir: string;
   readonly packageRoot: string;
 }
@@ -77,7 +78,7 @@ type DreamExecutor = (input: DreamExecutionInput) => Promise<DreamExecutionOutpu
 
 interface RunDreamOptions {
   readonly memoryHome?: string;
-  readonly profileName?: string;
+  readonly chatName?: string;
   readonly force?: boolean;
   readonly checkSchedule?: boolean;
   readonly now?: Date;
@@ -101,8 +102,8 @@ type DreamResult =
       readonly status: "skipped";
       readonly reason:
         | "disabled"
-        | "not_main_profile"
-        | "profile_missing"
+        | "not_main_chat"
+        | "chat_missing"
         | "already_dreamed_today"
         | "no_messages"
         | "no_new_messages"
@@ -137,12 +138,12 @@ function dreamConfigWithoutOptChat(): ResolvedDreamConfig {
   };
 }
 
-function readProfileSubagentModel(
-  profileDir: string,
+function readSubagentModel(
+  chatDir: string,
 ):
   | { readonly provider: string; readonly model: string; readonly thinking?: ThinkingLevel }
   | undefined {
-  const file = join(profileDir, "config.json");
+  const file = join(chatDir, "config.json");
   if (!existsSync(file)) return undefined;
   try {
     const raw: unknown = JSON.parse(readFileSync(file, "utf8"));
@@ -188,7 +189,7 @@ function isUsableModel(
 
 function resolveDreamModel(
   registry: ModelRegistry,
-  profileDir: string,
+  chatDir: string,
   dreamConfig: ResolvedDreamConfig,
 ): { readonly model: Model<Api>; readonly thinking: ThinkingLevel } {
   const thinking = dreamConfig.thinking ?? "medium";
@@ -201,13 +202,13 @@ function resolveDreamModel(
   const tierDefault = isUsableModel(registry, "tier", "default");
   if (tierDefault !== undefined) return { model: tierDefault, thinking };
 
-  const profileSubagent = readProfileSubagentModel(profileDir);
-  if (profileSubagent !== undefined) {
-    const candidate = isUsableModel(registry, profileSubagent.provider, profileSubagent.model);
+  const subagent = readSubagentModel(chatDir);
+  if (subagent !== undefined) {
+    const candidate = isUsableModel(registry, subagent.provider, subagent.model);
     if (candidate !== undefined) {
       return {
         model: candidate,
-        thinking: dreamConfig.thinking ?? profileSubagent.thinking ?? "medium",
+        thinking: dreamConfig.thinking ?? subagent.thinking ?? "medium",
       };
     }
   }
@@ -296,7 +297,7 @@ async function executeDreamSession(input: DreamExecutionInput): Promise<DreamExe
   try {
     await session.bindExtensions({});
     const registry = new ModelRegistry(session.modelRuntime);
-    const { model, thinking } = resolveDreamModel(registry, input.profileDir, input.dreamConfig);
+    const { model, thinking } = resolveDreamModel(registry, input.chatDir, input.dreamConfig);
     await session.setModel(model);
     session.setThinkingLevel(thinking);
     const modelLabel = `${model.provider}/${model.id} (${session.thinkingLevel})`;
@@ -383,8 +384,8 @@ function computeReviewStartMessageId(
 }
 
 interface ResolvedDreamContext {
-  readonly profileName: string;
-  readonly profileDir: string;
+  readonly chatName: string;
+  readonly chatDir: string;
   readonly agentDir: string;
   readonly packageRoot: string;
   readonly dreamConfig: ResolvedDreamConfig;
@@ -398,10 +399,10 @@ function resolveDreamContext(options: RunDreamOptions): ResolvedDreamContext {
   const loadedConfig = loadOptChatConfig(process.cwd(), undefined, env);
   const agentDir = options.agentDir ?? resolveAgentDir(env);
   const memoryHome = resolve(options.memoryHome ?? resolveMemoryHome(env));
-  const profileName = options.profileName ?? AUTO_MEMORY_PROFILE;
+  const chatName = options.chatName ?? MAIN_CHAT;
   return {
-    profileName,
-    profileDir: resolve(memoryHome, "profiles", profileName),
+    chatName,
+    chatDir: chatPath(memoryHome, chatName),
     agentDir,
     packageRoot: options.packageRoot ?? resolve(import.meta.dirname, ".."),
     dreamConfig: options.dreamConfig ?? loadedConfig?.dream ?? dreamConfigWithoutOptChat(),
@@ -428,7 +429,7 @@ function commitDreamSuccess(params: {
 }): DreamResult {
   const { ctx, priorState, review, staging, output, runId, startedAt, startedMs } = params;
   const { snapshot, startMessageId } = review;
-  const merge = applyDreamStaging(ctx.profileDir, staging);
+  const merge = applyDreamStaging(ctx.chatDir, staging);
   const finishedAt = new Date().toISOString();
   const reviewed =
     merge.deferred.length === 0
@@ -450,11 +451,11 @@ function commitDreamSuccess(params: {
     ...(merge.deferred.length > 0 ? { deferredFiles: [...merge.deferred] } : {}),
     consecutiveFailures: 0,
   };
-  saveDreamState(ctx.profileDir, nextState);
+  saveDreamState(ctx.chatDir, nextState);
 
-  const logPath = writeDreamRun(ctx.profileDir, {
+  const logPath = writeDreamRun(ctx.chatDir, {
     runId,
-    profile: ctx.profileName,
+    profile: ctx.chatName,
     startedAt,
     finishedAt,
     durationMs: Date.now() - startedMs,
@@ -480,7 +481,7 @@ function recordDreamFailure(params: {
   readonly error: unknown;
 }): DreamResult {
   const { ctx, review, runId, startedAt, startedMs } = params;
-  const priorState = loadDreamState(ctx.profileDir);
+  const priorState = loadDreamState(ctx.chatDir);
   const message = errorText(params.error);
   const finishedAt = new Date().toISOString();
   const failedState: DreamState = {
@@ -491,11 +492,11 @@ function recordDreamFailure(params: {
     lastRunId: runId,
     consecutiveFailures: priorState.consecutiveFailures + 1,
   };
-  if (ownsDreamLock(ctx.profileDir, runId)) saveDreamState(ctx.profileDir, failedState);
+  if (ownsDreamLock(ctx.chatDir, runId)) saveDreamState(ctx.chatDir, failedState);
 
-  const logPath = writeDreamRun(ctx.profileDir, {
+  const logPath = writeDreamRun(ctx.chatDir, {
     runId,
-    profile: ctx.profileName,
+    profile: ctx.chatName,
     startedAt,
     finishedAt,
     durationMs: Date.now() - startedMs,
@@ -515,15 +516,15 @@ export async function runDream(options: RunDreamOptions = {}): Promise<DreamResu
   if (isScheduledRun && !ctx.dreamConfig.enabled) {
     return { status: "skipped", reason: "disabled" };
   }
-  if (!isAutoMemoryProfile(ctx.profileName)) {
-    return { status: "skipped", reason: "not_main_profile" };
+  if (!isMainChat(ctx.chatName)) {
+    return { status: "skipped", reason: "not_main_chat" };
   }
-  if (!existsSync(ctx.profileDir)) {
-    return { status: "skipped", reason: "profile_missing" };
+  if (!existsSync(ctx.chatDir)) {
+    return { status: "skipped", reason: "chat_missing" };
   }
 
   const runId = randomUUID().slice(0, 8);
-  const lock = acquireDreamLock(ctx.profileDir, runId, ctx.now);
+  const lock = acquireDreamLock(ctx.chatDir, runId, ctx.now);
   if (lock === undefined) {
     return { status: "skipped", reason: "already_running" };
   }
@@ -533,7 +534,7 @@ export async function runDream(options: RunDreamOptions = {}): Promise<DreamResu
   let review: DreamReview | undefined;
 
   try {
-    const priorState = loadDreamState(ctx.profileDir);
+    const priorState = loadDreamState(ctx.chatDir);
     if (
       isScheduledRun &&
       !isDreamDue(priorState, ctx.now, ctx.dreamConfig.hour, ctx.dreamConfig.minute)
@@ -541,7 +542,7 @@ export async function runDream(options: RunDreamOptions = {}): Promise<DreamResu
       return { status: "skipped", reason: "already_dreamed_today" };
     }
 
-    const snapshot = await openReadOnlyOptChatMemory(ctx.profileDir);
+    const snapshot = await openReadOnlyOptChatMemory(ctx.chatDir);
     if (snapshot.messageCount === 0) {
       return { status: "skipped", reason: "no_messages" };
     }
@@ -552,7 +553,7 @@ export async function runDream(options: RunDreamOptions = {}): Promise<DreamResu
     }
     review = { snapshot, startMessageId };
 
-    const staging = createDreamStaging(ctx.profileDir, runId);
+    const staging = createDreamStaging(ctx.chatDir, runId);
     const prompt = buildDreamPrompt({
       memoryDir: staging.memoryDir,
       agentsMdPath: staging.agentsMdPath,
@@ -574,7 +575,7 @@ export async function runDream(options: RunDreamOptions = {}): Promise<DreamResu
       snapshot,
       prompt,
       dreamConfig: ctx.dreamConfig,
-      profileDir: ctx.profileDir,
+      chatDir: ctx.chatDir,
       agentDir: ctx.agentDir,
       packageRoot: ctx.packageRoot,
     });
@@ -592,7 +593,7 @@ export async function runDream(options: RunDreamOptions = {}): Promise<DreamResu
   } catch (error) {
     return recordDreamFailure({ ctx, review, runId, startedAt, startedMs, error });
   } finally {
-    cleanupDreamStaging(ctx.profileDir, runId);
+    cleanupDreamStaging(ctx.chatDir, runId);
     lock.release();
   }
 }
@@ -613,14 +614,14 @@ function launchAgentPlistPath(home: string = homedir()): string {
 interface LaunchAgentOptions {
   readonly nodeBin: string;
   readonly ypiBin: string;
-  readonly profileDir: string;
+  readonly chatDir: string;
   readonly hour: number;
   readonly minute: number;
   readonly env: NodeJS.ProcessEnv;
 }
 
 export function buildLaunchAgentPlist(options: LaunchAgentOptions): string {
-  const logFile = resolve(dreamDirPath(options.profileDir), "launchd.log");
+  const logFile = resolve(dreamDirPath(options.chatDir), "launchd.log");
   const envEntries: (readonly [string, string])[] = [
     ["HOME", options.env["HOME"] ?? homedir()],
     ["PATH", options.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin"],
@@ -678,15 +679,15 @@ function installDreamSchedule(
   if (process.platform !== "darwin") {
     throw new Error("Automatic LaunchAgent installation is only supported on macOS.");
   }
-  const profileDir = resolve(memoryHome, "profiles", AUTO_MEMORY_PROFILE);
-  mkdirSync(dreamDirPath(profileDir), { recursive: true, mode: 0o700 });
+  const chatDir = chatPath(memoryHome, MAIN_CHAT);
+  mkdirSync(dreamDirPath(chatDir), { recursive: true, mode: 0o700 });
   const plistPath = launchAgentPlistPath(env["HOME"] ?? homedir());
   mkdirSync(dirname(plistPath), { recursive: true });
   const ypiBin = resolve(import.meta.dirname, "bin.ts");
   const plist = buildLaunchAgentPlist({
     nodeBin: process.execPath,
     ypiBin,
-    profileDir,
+    chatDir,
     hour: dreamConfig.hour,
     minute: dreamConfig.minute,
     env,
@@ -728,18 +729,18 @@ function uninstallDreamSchedule(env: NodeJS.ProcessEnv = process.env): string {
   return `No schedule installed at ${plistPath}.`;
 }
 
-function formatDreamStatus(profileDir: string, env: NodeJS.ProcessEnv = process.env): string {
-  const state = loadDreamState(profileDir);
-  const activeLock = readActiveDreamLock(profileDir);
-  const indexContent = readMemoryIndex(profileDir);
+function formatDreamStatus(chatDir: string, env: NodeJS.ProcessEnv = process.env): string {
+  const state = loadDreamState(chatDir);
+  const activeLock = readActiveDreamLock(chatDir);
+  const indexContent = readMemoryIndex(chatDir);
   const indexLines = indexContent === undefined ? 0 : indexContent.split(/\r?\n/u).length;
   const indexBytes = indexContent === undefined ? 0 : Buffer.byteLength(indexContent, "utf8");
-  const fileCount = countMemoryFiles(profileDir);
+  const fileCount = countMemoryFiles(chatDir);
   const plistPath = launchAgentPlistPath(env["HOME"] ?? homedir());
   const scheduleInstalled = process.platform === "darwin" && existsSync(plistPath);
 
   const lines = [
-    `Profile: ${AUTO_MEMORY_PROFILE} (${profileDir})`,
+    `Chat: ${MAIN_CHAT} (${chatDir})`,
     `Memory files: ${fileCount} (MEMORY.md: ${indexLines}/${MEMORY_INDEX_MAX_LINES} lines, ${indexBytes}/${MEMORY_INDEX_MAX_BYTES} bytes)`,
     `Active dream: ${activeLock !== undefined ? `running (PID ${activeLock.pid}, run ${activeLock.runId}, started ${activeLock.startedAt})` : "idle"}`,
     `Last dream date: ${state.lastDreamDate ?? "never"}`,
@@ -762,7 +763,7 @@ function formatDreamStatus(profileDir: string, env: NodeJS.ProcessEnv = process.
 
 function formatDreamCliHelp(): string {
   return [
-    "ypi dream - Nightly Auto Memory consolidation for the main OptChat profile",
+    "ypi dream - Nightly Auto Memory consolidation for the main chat",
     "",
     "Usage:",
     "  ypi dream [options]",
@@ -790,7 +791,7 @@ export async function runDreamCli(
   const agentDir = resolveAgentDir(env);
   const memoryHome = resolveMemoryHome(env);
   const dreamConfig = config?.dream ?? dreamConfigWithoutOptChat();
-  const profileDir = resolve(memoryHome, "profiles", AUTO_MEMORY_PROFILE);
+  const chatDir = chatPath(memoryHome, MAIN_CHAT);
 
   if (argv.includes("--install-schedule")) {
     const installed = installDreamSchedule(memoryHome, dreamConfig, env);
@@ -804,12 +805,12 @@ export async function runDreamCli(
   }
 
   if (argv.includes("--status")) {
-    process.stdout.write(`${formatDreamStatus(profileDir, env)}\n`);
+    process.stdout.write(`${formatDreamStatus(chatDir, env)}\n`);
     return 0;
   }
 
   if (argv.includes("--log")) {
-    const [latest] = readDreamRuns(profileDir);
+    const [latest] = readDreamRuns(chatDir);
     process.stdout.write(
       `${latest === undefined ? "No dream logs found." : formatDreamRun(latest)}\n`,
     );
@@ -819,7 +820,7 @@ export async function runDreamCli(
   const force = argv.includes("--force");
   const result = await runDream({
     memoryHome,
-    profileName: AUTO_MEMORY_PROFILE,
+    chatName: MAIN_CHAT,
     force,
     checkSchedule: !force,
     agentDir,

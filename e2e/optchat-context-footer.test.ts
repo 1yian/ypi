@@ -114,6 +114,25 @@ function createHeadlessTerminal(): Terminal {
   };
 }
 
+function compact(runner: ExtensionRunner, reason: "manual" | "threshold" = "manual") {
+  return runner.emit({
+    type: "session_before_compact",
+    preparation: {
+      firstKeptEntryId: "",
+      messagesToSummarize: [],
+      turnPrefixMessages: [],
+      isSplitTurn: false,
+      tokensBefore: 900_000,
+      fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+      settings: { enabled: true, reserveTokens: 131_072, keepRecentTokens: 20_000 },
+    },
+    branchEntries: [],
+    reason,
+    willRetry: false,
+    signal: new AbortController().signal,
+  });
+}
+
 function renderFooter(factory: FooterFactory, theme: ExtensionUIContext["theme"]): string {
   assert.ok(factory !== undefined, "footer factory must be installed");
   const fakeTui = new TuiMainScreen(createHeadlessTerminal());
@@ -295,7 +314,7 @@ async function createFooterHarness(options: {
   };
 }
 
-void test("footer shows OptChat active context instead of raw Pi history after failed request context_edit, resume, and /fold", async () => {
+void test("footer shows OptChat active context instead of raw Pi history after failed request context_edit, resume, and /compact", async () => {
   const dir = mkdtempSync("/tmp/ypi-cf-");
   const agentDir = join(dir, "a");
   const sessionsDir = join(dir, "s");
@@ -413,16 +432,14 @@ void test("footer shows OptChat active context instead of raw Pi history after f
     );
 
     await harness.runner.emit({ type: "agent_settled", aborted: false });
-    const foldCmd = harness.runner.getCommand("fold");
-    assert.ok(foldCmd !== undefined, "/fold command must be registered");
-    await foldCmd.handler("", harness.runner.createCommandContext());
+    await compact(harness.runner);
 
-    const afterFold = harness.getScreenText();
+    const afterCompact = harness.getScreenText();
     assert.ok(
-      !afterFold.includes(" 5% "),
-      `footer must drop from pre-fold 51k after /fold, got:\n${afterFold}`,
+      !afterCompact.includes(" 5% "),
+      `footer must drop from 51k after /compact, got:\n${afterCompact}`,
     );
-    assert.ok(afterFold.includes(" <1% "));
+    assert.ok(afterCompact.includes(" <1% "));
 
     await harness.runner.emitInput("read runtime.ts", undefined, "interactive");
     const before2 = await harness.runner.emitBeforeAgentStart(
@@ -602,7 +619,7 @@ void test("footer still renders Pi context usage when OptChat is not active", as
   }
 });
 
-void test("a long turn folds on the provider's real token count before it reaches the model's context limit", async () => {
+void test("a long turn compacts on the provider's real token count before it reaches the model's context limit", async () => {
   const dir = mkdtempSync("/tmp/ypi-lim-");
   const configPath = join(dir, "optchat.json");
   writeFileSync(configPath, JSON.stringify({ memoryHome: join(dir, "m") }));
@@ -669,25 +686,10 @@ void test("a long turn folds on the provider's real token count before it reache
     const roomy = await reply("b", 900_000);
     assert.ok(
       roomy.includes(`"text":"${early}"`),
-      "900k of a 1M window still fits, so nothing folds",
+      "900k of a 1M window still fits, so nothing is compacted",
     );
 
-    const earlyCompaction = await runner.emit({
-      type: "session_before_compact",
-      preparation: {
-        firstKeptEntryId: "",
-        messagesToSummarize: [],
-        turnPrefixMessages: [],
-        isSplitTurn: false,
-        tokensBefore: 900_000,
-        fileOps: { read: new Set(), written: new Set(), edited: new Set() },
-        settings: { enabled: true, reserveTokens: 131_072, keepRecentTokens: 20_000 },
-      },
-      branchEntries: sessionManager.getBranch(),
-      reason: "threshold",
-      willRetry: false,
-      signal: new AbortController().signal,
-    });
+    const earlyCompaction = await compact(runner, "threshold");
     assert.equal(earlyCompaction?.cancel, true);
     const uninterrupted = await reply("still here", 910_000);
     assert.ok(
@@ -702,16 +704,20 @@ void test("a long turn folds on the provider's real token count before it reache
       "Pi leaves the threshold to OptChat",
     );
 
-    const folded = await reply("c", 975_000);
-    assert.equal(folded.includes(`"text":"${early}"`), false, "the early step moved into memory");
-    assert.ok(folded.includes('"text":"c"'), "the latest step stays word for word");
+    const compacted = await reply("c", 975_000);
+    assert.equal(
+      compacted.includes(`"text":"${early}"`),
+      false,
+      "the early step moved into memory",
+    );
+    assert.ok(compacted.includes('"text":"c"'), "the latest step stays word for word");
 
     await reply("later step", 300_000);
-    await runner.getCommand("fold")?.handler("", runner.createCommandContext());
-    const foldedByHand = await reply("d", 310_000);
-    assert.ok(foldedByHand.includes("go"), "folding by hand mid-turn keeps the task");
-    assert.equal(foldedByHand.includes('"text":"later step"'), false);
-    assert.ok(foldedByHand.includes('"text":"d"'));
+    await compact(runner);
+    const compactedByHand = await reply("d", 310_000);
+    assert.ok(compactedByHand.includes("go"), "compacting by hand mid-turn keeps the task");
+    assert.equal(compactedByHand.includes('"text":"later step"'), false);
+    assert.ok(compactedByHand.includes('"text":"d"'));
     assert.ok(harness.getScreenText().includes(" <1% "), harness.getScreenText());
     assert.deepEqual(harness.errorNotifications, []);
   } finally {

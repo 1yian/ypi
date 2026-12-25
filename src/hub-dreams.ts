@@ -1,7 +1,7 @@
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { resolve } from "node:path";
 import { Markdown, matchesKey, visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
-import { autoMemoryProfileDir } from "./auto-memory.ts";
+import { mainChatDir } from "./auto-memory.ts";
 import { loadOptChatConfig } from "./config.ts";
 import {
   formatLocalDate,
@@ -110,22 +110,22 @@ function nightSky(theme: Theme, width: number, caption: string): string[] {
 
 export function createDreamsTab(options: DreamsTabOptions): HubTab {
   const view = new SplitView();
-  const profileDir = autoMemoryProfileDir();
+  const chatDir = mainChatDir();
   const schedule = loadOptChatConfig()?.dream;
-  let runs = readDreamRuns(profileDir);
-  let notes = loadNotes(profileDir);
+  let runs = readDreamRuns(chatDir);
+  let notes = loadNotes(chatDir);
   let picked = 0;
   let readAt = Date.now();
 
   const refresh = (): void => {
     if (Date.now() - readAt < REFRESH_MS) return;
     readAt = Date.now();
-    runs = readDreamRuns(profileDir);
-    notes = loadNotes(profileDir);
+    runs = readDreamRuns(chatDir);
+    notes = loadNotes(chatDir);
   };
 
   const noteFor = ({ file }: DreamChange): MemoryNote | undefined =>
-    notes.find((note) => note.path === resolve(profileDir, file));
+    notes.find((note) => note.path === resolve(chatDir, file));
 
   const openable = (): readonly MemoryNote[] => {
     const run = runs[view.index];
@@ -208,7 +208,7 @@ export function createDreamsTab(options: DreamsTabOptions): HubTab {
     render(theme, width, height) {
       refresh();
       const { list, detail: detailWidth } = SplitView.widths(width);
-      const lock = readActiveDreamLock(profileDir);
+      const lock = readActiveDreamLock(chatDir);
       const status =
         lock === undefined
           ? theme.fg("dim", nextDream())
@@ -259,7 +259,7 @@ export function createDreamsTab(options: DreamsTabOptions): HubTab {
         return true;
       }
       if (matchesKey(data, "r")) {
-        if (readActiveDreamLock(profileDir) === undefined) options.startDream();
+        if (readActiveDreamLock(chatDir) === undefined) options.startDream();
         return true;
       }
       return false;

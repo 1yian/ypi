@@ -1,32 +1,32 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { resolveMemoryHome } from "./config.ts";
-import { AUTO_MEMORY_PROFILE, buildAutoMemoryPrompt, MEMORY_INDEX_NAME } from "./memory-prompts.ts";
+import { chatPath, resolveMemoryHome } from "./config.ts";
+import { MAIN_CHAT, buildAutoMemoryPrompt, MEMORY_INDEX_NAME } from "./memory-prompts.ts";
 
-export function isAutoMemoryProfile(profileName: string | undefined): boolean {
-  return profileName === AUTO_MEMORY_PROFILE;
+export function isMainChat(chatName: string | undefined): boolean {
+  return chatName === MAIN_CHAT;
 }
 
-export function autoMemoryProfileDir(env: NodeJS.ProcessEnv = process.env): string {
-  return resolve(resolveMemoryHome(env), "profiles", AUTO_MEMORY_PROFILE);
+export function mainChatDir(env: NodeJS.ProcessEnv = process.env): string {
+  return chatPath(resolveMemoryHome(env), MAIN_CHAT);
 }
 
-export function memoryDirPath(profileDir: string): string {
-  return resolve(profileDir, "memory");
+export function memoryDirPath(chatDir: string): string {
+  return resolve(chatDir, "memory");
 }
 
-export function memoryIndexPath(profileDir: string): string {
-  return resolve(profileDir, "memory", MEMORY_INDEX_NAME);
+export function memoryIndexPath(chatDir: string): string {
+  return resolve(chatDir, "memory", MEMORY_INDEX_NAME);
 }
 
-export function ensureMemoryDir(profileDir: string): string {
-  const dir = memoryDirPath(profileDir);
+export function ensureMemoryDir(chatDir: string): string {
+  const dir = memoryDirPath(chatDir);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   return dir;
 }
 
-export function readMemoryIndex(profileDir: string): string | undefined {
-  const indexFile = memoryIndexPath(profileDir);
+export function readMemoryIndex(chatDir: string): string | undefined {
+  const indexFile = memoryIndexPath(chatDir);
   if (!existsSync(indexFile)) return undefined;
   try {
     return readFileSync(indexFile, "utf8");
@@ -35,12 +35,12 @@ export function readMemoryIndex(profileDir: string): string | undefined {
   }
 }
 
-export function renderAutoMemoryForProfile(
-  profileName: string | undefined,
-  profileDir: string,
+export function renderAutoMemory(
+  chatName: string | undefined,
+  chatDir: string,
 ): string | undefined {
-  if (!isAutoMemoryProfile(profileName)) return undefined;
-  const dir = ensureMemoryDir(profileDir);
-  const indexContent = readMemoryIndex(profileDir);
+  if (!isMainChat(chatName)) return undefined;
+  const dir = ensureMemoryDir(chatDir);
+  const indexContent = readMemoryIndex(chatDir);
   return buildAutoMemoryPrompt(dir, indexContent);
 }

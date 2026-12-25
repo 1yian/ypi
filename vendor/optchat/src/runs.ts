@@ -61,20 +61,20 @@ export function sessionMessages(file: string): AgentMessage[] {
   return SessionManager.open(file).getEntries().flatMap(e => e.type === 'message' ? [e.message] : []);
 }
 
-/** Metadata sits beside the SDK's canonical child transcripts, inside this profile. */
+/** Metadata sits beside the SDK's canonical child transcripts, inside this chat. */
 export class RunHistory {
   readonly records = new Map<string, RunInfo>();
   readonly warnings: string[] = [];
   private readonly directory: string;
-  constructor(profileDirectory: string, recover = true) {
-    this.directory = join(profileDirectory, 'runs');
+  constructor(chatDirectory: string, recover = true) {
+    this.directory = join(chatDirectory, 'runs');
     const files = existsSync(this.directory) ? readdirSync(this.directory) : [];
     for (const file of files.filter(f => f.endsWith('.optchat.json'))) {
       try {
         const run: unknown = JSON.parse(readFileSync(join(this.directory, file), 'utf8'));
         if (record(run) && run.depth === undefined) run.depth = 1;
         if (!isRun(run) || file !== `${run.id}.optchat.json`) throw new Error('Invalid metadata');
-        // Never follow a stored transcript pointer outside this profile's run directory.
+        // Never follow a stored transcript pointer outside this chat's run directory.
         if (run.sessionFile) run.sessionFile = join(this.directory, basename(run.sessionFile));
         this.records.set(run.id, run);
         if (recover && isActiveRun(run)) {

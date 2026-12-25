@@ -71,7 +71,7 @@ const codexTyped = (content: unknown) => (Array.isArray(content) ? content : [co
  * messages it attributes to the agent; the user typed everything else.
  */
 const piTyped = (m: Record<string, unknown>) => m.role === 'user' && m.attribution !== 'agent' && m.synthetic !== true;
-/** OptChat writes `optchat.*` entries into every session it runs; those messages are already in a profile's memory. */
+/** OptChat writes `optchat.*` entries into every session it runs; those messages are already in a chat's memory. */
 const optchatEntry = (v: Record<string, unknown>) => v.type === 'custom' && String(v.customType).startsWith('optchat.');
 /** Pi's sessions, then OMP's: its default profile in ~/.omp/agent/sessions, others in ~/.omp/profiles/<name>/agent/sessions. */
 async function piRoots(): Promise<string[]> {
@@ -103,7 +103,7 @@ const digest = (s: string) => createHash('sha256').update(s).digest('hex');
 /**
  * A resumed Claude Code session copies the earlier messages into its own file, each with its uuid and text, so a copy
  * matches on those across files. The header line names the file (and its format has changed), and a command stored raw
- * by an older import is read as typed, so entries already in a profile match too. Messages without a uuid never match.
+ * by an older import is read as typed, so entries already in a chat match too. Messages without a uuid never match.
  */
 export function copyKey(e: Pick<ImportedEntry, 'kind' | 'text' | 'origin'>): string | undefined {
   if (e.origin?.source !== 'claude' || e.origin.message.startsWith('line:')) return undefined;
@@ -206,7 +206,7 @@ export async function scanLocal(source: 'claude' | 'codex' | 'pi', roots?: strin
     }
   }
   return { conversations: conversations.sort((a, b) => b.date.localeCompare(a.date)), warnings,
-    note: underOptChat ? `${underOptChat} session${underOptChat === 1 ? '' : 's'} ran under OptChat and ${underOptChat === 1 ? 'is' : 'are'} already in a profile's memory; skipped.` : undefined };
+    note: underOptChat ? `${underOptChat} chat${underOptChat === 1 ? '' : 's'} ran under OptChat and ${underOptChat === 1 ? 'is' : 'are'} already in a chat's memory; skipped.` : undefined };
 }
 /**
  * Lists a ZIP, or reads one member, with the system's own tool, which checks CRCs and handles ZIP64: `unzip` on macOS and

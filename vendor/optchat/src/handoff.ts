@@ -28,12 +28,12 @@ function formatEvidence({ run, messages, transcriptError }: HandoffEvidence) {
   return transcript + (undelivered.length ? `\nMessages queued but NOT delivered to this agent:\n${undelivered.map(g => g.text).join('\n')}` : '');
 }
 
-/** Summarize in one call when possible; otherwise fold chunks with the prior handoff included in the budget. */
+/** Summarize in one call when possible; otherwise work through chunks with the prior handoff included in the budget. */
 export function createHandoffSummarizer(registry: ModelRegistry, choice: () => ModelChoice,
   usage: (message: AssistantMessage) => void, retryDelays?: readonly number[]) {
   return async (run: RunInfo, messages: AgentMessage[], descendants: HandoffEvidence[] = []) => {
     const selected = choice(), model = registry.find(selected.provider, selected.model);
-    if (!model) throw new Error('Profile compactor model unavailable');
+    if (!model) throw new Error('Chat compactor model unavailable');
     const transcript = Buffer.from([{ run, messages }, ...descendants].map(formatEvidence).join('\n\n'));
     const maxTokens = Math.min(OUTPUT_TOKENS, model.maxTokens, Math.floor(model.contextWindow / 4));
     // Estimate four UTF-8 bytes per token, reserving 20% of the window for estimation

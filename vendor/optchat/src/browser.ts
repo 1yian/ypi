@@ -2,10 +2,10 @@ import { join } from 'node:path';
 import { atomicWrite } from './store.ts';
 import { type Memory } from './memory.ts';
 
-// One self-contained, read-only HTML snapshot of a profile's memory.
-export function exportBrowser(memory: Memory, profile: string, directory = memory.directory) {
+// One self-contained, read-only HTML snapshot of a chat's memory.
+export function exportBrowser(memory: Memory, chat: string, directory = memory.directory) {
   const data = JSON.stringify({
-    profile, budget: memory.budget, size: memory.size, view: memory.view,
+    chat, budget: memory.budget, size: memory.size, view: memory.view,
     root: memory.root.map(({ i, kind, text, date, origin }) => ({ i, kind, text, date, ...(origin ? { origin: { source: origin.source, title: origin.title } } : {}) })),
     tree: [...memory.tree.values()].map(({ l, i, text }) => ({ l, i, text })),
   }).replace(/</g, '\\u003c');
@@ -57,9 +57,9 @@ mark{background:var(--hl);color:inherit;border-radius:2px;padding:0 1px}
 .empty{color:var(--muted);margin-top:40px}
 </style>
 <div class="wrap">
-<header><h1>Memory <small id="profile"></small></h1><p class="lede" id="lede"></p>
-<p class="explain">Recent messages are kept one by one. Older ones are folded into summaries of 2, 4, 8 or more messages, so the whole history fits in what the model reads each turn. Open a summary to see the two halves it was made from, down to the original messages.</p>
-<div class="shape" id="shape"></div><div class="axis"><span id="from"></span><span>Each bar is one block the model sees. Taller bars fold more messages.</span><span>now</span></div></header>
+<header><h1>Memory <small id="chat"></small></h1><p class="lede" id="lede"></p>
+<p class="explain">Recent messages are kept one by one. Older ones are compacted into summaries of 2, 4, 8 or more messages, so the whole history fits in what the model reads each turn. Open a summary to see the two halves it was made from, down to the original messages.</p>
+<div class="shape" id="shape"></div><div class="axis"><span id="from"></span><span>Each bar is one block the model sees. Taller bars cover more messages.</span><span>now</span></div></header>
 <nav><button id="tab-view" class="on">What the model sees</button><button id="tab-search">Search</button></nav>
 <main id="view"></main>
 <main id="search" hidden><input type="search" id="q" placeholder="Search every message" autocomplete="off"><p class="count" id="count"></p><div id="hits"></div></main>
@@ -167,7 +167,7 @@ function reveal(m) {
   target(el);
 }
 
-document.getElementById('profile').textContent = D.profile;
+document.getElementById('chat').textContent = D.chat;
 if (!D.root.length) { document.getElementById('lede').textContent = 'No messages yet.'; document.querySelector('.shape').remove(); document.querySelector('.axis').remove(); }
 else {
   const kb = n => Math.round(n / 1000).toLocaleString() + ' KB';

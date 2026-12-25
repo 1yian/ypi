@@ -18,7 +18,7 @@ import {
 } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { z } from "zod";
-import { autoMemoryProfileDir, ensureMemoryDir, memoryDirPath } from "./auto-memory.ts";
+import { mainChatDir, ensureMemoryDir, memoryDirPath } from "./auto-memory.ts";
 
 export const STALE_LOCK_MS = 2 * 60 * 60 * 1000;
 export const DEFAULT_DREAM_HOUR = 3;
@@ -139,24 +139,24 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-export function dreamDirPath(profileDir: string): string {
-  return resolve(profileDir, "dream");
+export function dreamDirPath(chatDir: string): string {
+  return resolve(chatDir, "dream");
 }
 
-function dreamStatePath(profileDir: string): string {
-  return resolve(dreamDirPath(profileDir), "state.json");
+function dreamStatePath(chatDir: string): string {
+  return resolve(dreamDirPath(chatDir), "state.json");
 }
 
-export function dreamLockPath(profileDir: string): string {
-  return resolve(dreamDirPath(profileDir), "lock");
+export function dreamLockPath(chatDir: string): string {
+  return resolve(dreamDirPath(chatDir), "lock");
 }
 
-export function dreamRunsDirPath(profileDir: string): string {
-  return resolve(dreamDirPath(profileDir), "runs");
+export function dreamRunsDirPath(chatDir: string): string {
+  return resolve(dreamDirPath(chatDir), "runs");
 }
 
-function dreamStagingPath(profileDir: string, runId: string): string {
-  return resolve(dreamDirPath(profileDir), "staging", runId);
+function dreamStagingPath(chatDir: string, runId: string): string {
+  return resolve(dreamDirPath(chatDir), "staging", runId);
 }
 
 function tempPathBeside(filePath: string): string {
@@ -245,8 +245,8 @@ export function msUntilNextDream(
   return Math.max(1000, next.getTime() - now.getTime());
 }
 
-export function loadDreamState(profileDir: string): DreamState {
-  const file = dreamStatePath(profileDir);
+export function loadDreamState(chatDir: string): DreamState {
+  const file = dreamStatePath(chatDir);
   if (!existsSync(file)) return { consecutiveFailures: 0 };
   try {
     const raw: unknown = JSON.parse(readFileSync(file, "utf8"));
@@ -256,9 +256,9 @@ export function loadDreamState(profileDir: string): DreamState {
   }
 }
 
-export function saveDreamState(profileDir: string, state: DreamState): void {
+export function saveDreamState(chatDir: string, state: DreamState): void {
   const parsed = DreamStateSchema.parse(state);
-  writePrivateFileAtomic(dreamStatePath(profileDir), `${JSON.stringify(parsed, null, 2)}\n`);
+  writePrivateFileAtomic(dreamStatePath(chatDir), `${JSON.stringify(parsed, null, 2)}\n`);
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -290,11 +290,11 @@ function isLockStale(info: DreamLockInfo | undefined, nowMs: number, staleMs: nu
 }
 
 export function readActiveDreamLock(
-  profileDir: string,
+  chatDir: string,
   now: Date = new Date(),
   staleMs: number = STALE_LOCK_MS,
 ): DreamLockInfo | undefined {
-  const file = dreamLockPath(profileDir);
+  const file = dreamLockPath(chatDir);
   if (!existsSync(file)) return undefined;
   const info = parseLockFile(file);
   if (isLockStale(info, now.getTime(), staleMs)) return undefined;
@@ -321,21 +321,21 @@ function tryPublishLock(file: string, info: DreamLockInfo): boolean {
   }
 }
 
-export function cleanupDreamStaging(profileDir: string, runId: string): void {
+export function cleanupDreamStaging(chatDir: string, runId: string): void {
   try {
-    rmSync(dreamStagingPath(profileDir, runId), { recursive: true, force: true });
+    rmSync(dreamStagingPath(chatDir, runId), { recursive: true, force: true });
   } catch {
     void 0;
   }
 }
 
 function tryRemoveStaleLock(
-  profileDir: string,
+  chatDir: string,
   runId: string,
   nowMs: number,
   staleMs: number,
 ): boolean {
-  const file = dreamLockPath(profileDir);
+  const file = dreamLockPath(chatDir);
   if (!isLockStale(parseLockFile(file), nowMs, staleMs)) return false;
   const displaced = `${file}.${runId}.stale`;
   try {
@@ -349,24 +349,24 @@ function tryRemoveStaleLock(
       tryLink(displaced, file);
       return false;
     }
-    if (info !== undefined) cleanupDreamStaging(profileDir, info.runId);
+    if (info !== undefined) cleanupDreamStaging(chatDir, info.runId);
     return true;
   } finally {
     rmSync(displaced, { force: true });
   }
 }
 
-export function ownsDreamLock(profileDir: string, runId: string): boolean {
-  return parseLockFile(dreamLockPath(profileDir))?.runId === runId;
+export function ownsDreamLock(chatDir: string, runId: string): boolean {
+  return parseLockFile(dreamLockPath(chatDir))?.runId === runId;
 }
 
 export function acquireDreamLock(
-  profileDir: string,
+  chatDir: string,
   runId: string,
   now: Date = new Date(),
   staleMs: number = STALE_LOCK_MS,
 ): DreamLockHandle | undefined {
-  const file = dreamLockPath(profileDir);
+  const file = dreamLockPath(chatDir);
   const info: DreamLockInfo = {
     pid: process.pid,
     startedAt: now.toISOString(),
@@ -374,14 +374,14 @@ export function acquireDreamLock(
   };
 
   if (!tryPublishLock(file, info)) {
-    if (!tryRemoveStaleLock(profileDir, runId, now.getTime(), staleMs)) return undefined;
+    if (!tryRemoveStaleLock(chatDir, runId, now.getTime(), staleMs)) return undefined;
     if (!tryPublishLock(file, info)) return undefined;
   }
 
   return {
     info,
     release() {
-      if (ownsDreamLock(profileDir, runId)) rmSync(file, { force: true });
+      if (ownsDreamLock(chatDir, runId)) rmSync(file, { force: true });
     },
   };
 }
@@ -423,9 +423,9 @@ function snapshotDirectory(rootDir: string): Map<string, FileSnapshot> {
   return files;
 }
 
-export function createDreamStaging(profileDir: string, runId: string): DreamStaging {
-  const liveMemoryDir = ensureMemoryDir(profileDir);
-  const root = dreamStagingPath(profileDir, runId);
+export function createDreamStaging(chatDir: string, runId: string): DreamStaging {
+  const liveMemoryDir = ensureMemoryDir(chatDir);
+  const root = dreamStagingPath(chatDir, runId);
   const memoryDir = resolve(root, "memory");
   const agentsMdPath = resolve(root, "AGENTS.md");
   mkdirSync(memoryDir, { recursive: true, mode: 0o700 });
@@ -435,7 +435,7 @@ export function createDreamStaging(profileDir: string, runId: string): DreamStag
     writePrivateFileAtomic(resolve(memoryDir, relPath), snap.content);
   }
 
-  const liveAgentsPath = resolve(profileDir, "AGENTS.md");
+  const liveAgentsPath = resolve(chatDir, "AGENTS.md");
   const baselineAgentsMd = readSnapshot(liveAgentsPath);
   if (baselineAgentsMd !== undefined) {
     writePrivateFileAtomic(agentsMdPath, baselineAgentsMd.content);
@@ -666,11 +666,11 @@ function collectMemoryEntries(
     });
 }
 
-export function applyDreamStaging(profileDir: string, staging: DreamStaging): DreamMergeResult {
-  const liveMemoryDir = ensureMemoryDir(profileDir);
+export function applyDreamStaging(chatDir: string, staging: DreamStaging): DreamMergeResult {
+  const liveMemoryDir = ensureMemoryDir(chatDir);
   const stagedMemory = snapshotDirectory(staging.memoryDir);
   const stagedAgentsMd = readSnapshot(staging.agentsMdPath);
-  if (!ownsDreamLock(profileDir, staging.runId)) {
+  if (!ownsDreamLock(chatDir, staging.runId)) {
     throw new Error("Dream lost its lock before merging; nothing was changed.");
   }
   if (
@@ -680,7 +680,7 @@ export function applyDreamStaging(profileDir: string, staging: DreamStaging): Dr
     throw new Error("Dream staging files are missing; nothing was changed.");
   }
 
-  const agentsPath = resolve(profileDir, "AGENTS.md");
+  const agentsPath = resolve(chatDir, "AGENTS.md");
   const agentsEntry: MergeEntry = {
     name: "AGENTS.md",
     path: agentsPath,
@@ -731,14 +731,14 @@ export function applyDreamStaging(profileDir: string, staging: DreamStaging): Dr
   };
 }
 
-function resolveActiveMemoryDir(profileDir: string): string {
-  const pointerFile = join(profileDir, "active-memory.json");
-  if (!existsSync(pointerFile)) return profileDir;
+function resolveActiveMemoryDir(chatDir: string): string {
+  const pointerFile = join(chatDir, "active-memory.json");
+  if (!existsSync(pointerFile)) return chatDir;
   const raw: unknown = JSON.parse(readFileSync(pointerFile, "utf8"));
   if (typeof raw !== "string" || (raw !== "." && !/^memories\/[a-f0-9-]{36}$/u.test(raw))) {
     throw new Error("Invalid active memory pointer.");
   }
-  const memoryDir = join(profileDir, raw);
+  const memoryDir = join(chatDir, raw);
   if (!existsSync(join(memoryDir, "main"))) {
     throw new Error("Active memory generation is missing.");
   }
@@ -992,8 +992,8 @@ function createReadOnlyOptChatMemory(
   };
 }
 
-export function openReadOnlyOptChatMemory(profileDir: string): Promise<ReadOnlyOptChatSnapshot> {
-  const memoryDir = resolveActiveMemoryDir(profileDir);
+export function openReadOnlyOptChatMemory(chatDir: string): Promise<ReadOnlyOptChatSnapshot> {
+  const memoryDir = resolveActiveMemoryDir(chatDir);
   const entries = loadContiguousEntries(join(memoryDir, "main"));
   const tree = loadSummaryTree(join(memoryDir, "tree"), entries.length);
   const viewParts = loadSavedViewParts(
@@ -1021,15 +1021,15 @@ export function openReadOnlyOptChatMemory(profileDir: string): Promise<ReadOnlyO
   });
 }
 
-export function writeDreamRun(profileDir: string, record: DreamRunRecord): string {
+export function writeDreamRun(chatDir: string, record: DreamRunRecord): string {
   const name = `${record.startedAt.replaceAll(":", "-")}-${record.runId}.json`;
-  const path = resolve(dreamRunsDirPath(profileDir), name);
+  const path = resolve(dreamRunsDirPath(chatDir), name);
   writePrivateFileAtomic(path, `${JSON.stringify(record, null, 2)}\n`);
   return path;
 }
 
-export function readDreamRuns(profileDir: string): readonly DreamRunRecord[] {
-  const runsDir = dreamRunsDirPath(profileDir);
+export function readDreamRuns(chatDir: string): readonly DreamRunRecord[] {
+  const runsDir = dreamRunsDirPath(chatDir);
   if (!existsSync(runsDir)) return [];
   return readdirSync(runsDir)
     .filter((name) => name.endsWith(".json"))
@@ -1049,7 +1049,7 @@ export function readDreamRuns(profileDir: string): readonly DreamRunRecord[] {
 export function formatDreamRun(record: DreamRunRecord): string {
   const lines: string[] = [
     `runId: ${record.runId}`,
-    `profile: ${record.profile}`,
+    `chat: ${record.profile}`,
     `status: ${record.status}`,
     `startedAt: ${record.startedAt}`,
     `finishedAt: ${record.finishedAt}`,
@@ -1086,13 +1086,13 @@ export function formatDreamRun(record: DreamRunRecord): string {
 }
 
 export function readDreamIndicator(): "running" | "failed" | undefined {
-  const profileDir = autoMemoryProfileDir();
-  if (readActiveDreamLock(profileDir) !== undefined) return "running";
-  return loadDreamState(profileDir).lastStatus === "failed" ? "failed" : undefined;
+  const chatDir = mainChatDir();
+  if (readActiveDreamLock(chatDir) !== undefined) return "running";
+  return loadDreamState(chatDir).lastStatus === "failed" ? "failed" : undefined;
 }
 
-export function countMemoryFiles(profileDir: string): number {
-  const dir = memoryDirPath(profileDir);
+export function countMemoryFiles(chatDir: string): number {
+  const dir = memoryDirPath(chatDir);
   if (!existsSync(dir)) return 0;
   return snapshotDirectory(dir).size;
 }

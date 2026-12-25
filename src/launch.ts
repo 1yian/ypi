@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { customSessionDir, latestChatFile } from "./chats.ts";
+import { ChatNameSchema, chatPath, loadOptChatConfig, resolveAgentDir } from "./config.ts";
 
 interface BundledExtension {
   readonly id: string;
@@ -12,6 +13,13 @@ export interface LaunchOptions {
   readonly packageRoot?: string;
   readonly cwd?: string;
   readonly env?: NodeJS.ProcessEnv;
+  readonly interactive?: boolean;
+}
+
+interface NamedChat {
+  readonly name: string;
+  readonly dir: string;
+  readonly file: string | undefined;
 }
 
 export interface LaunchPlan {
@@ -19,6 +27,7 @@ export interface LaunchPlan {
   readonly piBin: string;
   readonly args: readonly string[];
   readonly env?: Readonly<Record<string, string>>;
+  readonly chat?: NamedChat;
 }
 
 const PASSTHROUGH_SUBCOMMANDS = new Set([
@@ -63,14 +72,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function resolveAgentDir(env: NodeJS.ProcessEnv): string {
-  const configured = env["PI_CODING_AGENT_DIR"]?.trim();
-  if (configured !== undefined && configured.length > 0) {
-    return resolve(configured.replace(/^~(?=\/|$)/u, homedir()));
-  }
-  return join(homedir(), ".pi", "agent");
-}
-
 function readConfiguredPackageSources(settingsPath: string): readonly string[] {
   if (!existsSync(settingsPath)) return [];
   try {
@@ -108,42 +109,87 @@ function hasFlag(argv: readonly string[], names: readonly string[]): boolean {
   return false;
 }
 
-function stripYpiFlags(argv: readonly string[]): {
+const CHAT_FLAGS = ["--chat", "--optchat-profile"];
+
+interface YpiFlags {
   readonly isolated: boolean;
   readonly showYpiHelp: boolean;
   readonly autoExit: string | undefined;
+  readonly chat: string | undefined;
   readonly rest: readonly string[];
-} {
+}
+
+function parseChatName(value: string | undefined): string {
+  const parsed = ChatNameSchema.safeParse(value);
+  if (!parsed.success) {
+    throw new Error(
+      "--chat needs a name of lowercase letters, digits, hyphens, or underscores, for example --chat main.",
+    );
+  }
+  return parsed.data;
+}
+
+function parseYpiFlags(argv: readonly string[]): YpiFlags {
+  const end = argv.indexOf("--");
+  const own = end === -1 ? argv : argv.slice(0, end);
   let isolated = false;
   let showYpiHelp = false;
   let autoExit: string | undefined;
+  let chat: string | undefined;
   const rest: string[] = [];
-  let afterDoubleDash = false;
-  for (const arg of argv) {
-    if (arg === "--") {
-      afterDoubleDash = true;
-      rest.push(arg);
-      continue;
-    }
-    if (!afterDoubleDash && arg === "--isolated") {
-      isolated = true;
-      continue;
-    }
-    if (!afterDoubleDash && arg === "--ypi-help") {
-      showYpiHelp = true;
-      continue;
-    }
-    if (!afterDoubleDash && arg === "--auto-exit") {
-      autoExit = "1";
-      continue;
-    }
-    if (!afterDoubleDash && arg.startsWith("--auto-exit=")) {
-      autoExit = arg.slice("--auto-exit=".length) || "1";
-      continue;
-    }
-    rest.push(arg);
+  for (let i = 0; i < own.length; i += 1) {
+    const arg = own[i] ?? "";
+    const chatFlag = CHAT_FLAGS.find((flag) => arg === flag || arg.startsWith(`${flag}=`));
+    if (chatFlag !== undefined) {
+      if (arg === chatFlag) i += 1;
+      chat = parseChatName(arg === chatFlag ? own[i] : arg.slice(chatFlag.length + 1));
+    } else if (arg === "--isolated") isolated = true;
+    else if (arg === "--ypi-help") showYpiHelp = true;
+    else if (arg === "--auto-exit") autoExit = "1";
+    else if (arg.startsWith("--auto-exit=")) autoExit = arg.slice("--auto-exit=".length) || "1";
+    else rest.push(arg);
   }
-  return { isolated, showYpiHelp, autoExit, rest };
+  if (end !== -1) rest.push(...argv.slice(end));
+  return { isolated, showYpiHelp, autoExit, chat, rest };
+}
+
+const CONTINUE_FLAGS = ["-c", "--continue"];
+const PICK_FLAGS = ["-r", "--resume", "--session"];
+const SEPARATE_FLAGS = ["--session-id", "--fork", "--no-session"];
+const UNATTENDED_FLAGS = ["-p", "--print", "--mode", "--export", "--list-models"];
+
+function planChat(
+  asked: string | undefined,
+  rest: readonly string[],
+  interactive: boolean,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): { readonly chat?: NamedChat; readonly args: readonly string[] } {
+  const config = loadOptChatConfig(cwd, undefined, env);
+  const picksItsOwn = [...CONTINUE_FLAGS, ...PICK_FLAGS, ...SEPARATE_FLAGS, ...UNATTENDED_FLAGS];
+  const usual = interactive && !hasFlag(rest, picksItsOwn) ? config?.chat : undefined;
+  const name = asked ?? usual;
+  if (name === undefined) return { args: rest };
+  if (config === undefined) {
+    throw new Error("--chat needs OptChat memory, which is turned off.");
+  }
+  const separate = SEPARATE_FLAGS.find((flag) => hasFlag(rest, [flag]));
+  if (separate !== undefined) {
+    throw new Error(
+      `--chat ${name} opens that chat's own messages, so it cannot take ${separate}.`,
+    );
+  }
+  const dir = chatPath(config.memoryHome, name);
+  if (hasFlag(rest, PICK_FLAGS)) {
+    return { chat: { name, dir, file: undefined }, args: ["--chat", name, ...rest] };
+  }
+  const custom = customSessionDir(cwd, env);
+  const roots = [...(custom === undefined ? [] : [custom]), join(resolveAgentDir(env), "sessions")];
+  const file = latestChatFile(dir, roots);
+  const reopen = file === undefined ? [] : ["--session", file];
+  const end = rest.indexOf("--");
+  const kept = rest.filter((arg, i) => !CONTINUE_FLAGS.includes(arg) || (end !== -1 && i > end));
+  return { chat: { name, dir, file }, args: ["--chat", name, ...reopen, ...kept] };
 }
 
 export function formatYpiHelp(): string {
@@ -151,12 +197,14 @@ export function formatYpiHelp(): string {
     "ypi - Pi with pi-tiers, pi-web-access, pi-fff, OptChat, ypi themes, TUI, and /calm",
     "",
     "Usage:",
-    "  ypi [ypi-options] [pi-options...] [prompt...]",
+    "  ypi [ypi-options] [pi-options...] [prompt...]   Start a new chat",
+    "  ypi --chat <name>       Open a named chat where you left it, or create it",
     "  ypi dream [--force | --status | --log | --install-schedule | --uninstall-schedule]",
     '  ypi spawn --name <name> "task"          Run a worker (a live pane inside Herdr)',
     '  ypi notify [--from <name>] "message"   Leave a message for the main chat',
     "",
     "ypi options:",
+    "  --chat <name>       Open this chat with its messages, model, and memory",
     "  --isolated          Disable global Pi extensions and load only ypi's bundle",
     "  --auto-exit[=MS]    Exit cleanly after an unattended interactive turn settles",
     "  --ypi-help          Show this help (use --help for full Pi CLI help)",
@@ -164,13 +212,13 @@ export function formatYpiHelp(): string {
     "Environment:",
     "  YPI_THEME           Initial theme override (default: ypi, or ypi-light/ypi)",
     "  YPI_ISOLATED=1      Same as --isolated",
-    "  YPI_AUTO_EXIT=1     Auto-exit interactive session when idle (any key cancels)",
+    "  YPI_AUTO_EXIT=1     Close the window when idle (any key cancels)",
     "  YPI_AUTO_EXIT_MS    Grace window in ms before auto-exit (default: 2500)",
     "  YPI_PI_BIN          Path to pi executable (default: pi)",
     "  YPI_OPTCHAT=0       Disable OptChat memory (on by default)",
-    "  YPI_OPTCHAT_PROFILE Optional persistent OptChat profile name (default: per-session)",
+    "  YPI_CHAT            Chat a plain interactive ypi opens (default: a new chat)",
     "  YPI_OPTCHAT_CONFIG  Explicit path to optchat.json",
-    "  YPI_DREAM=0         Disable automatic nightly/catch-up dreams for main profile",
+    "  YPI_DREAM=0         Disable automatic nightly/catch-up dreams for the main chat",
     "  YPI_DREAM_MODEL     Override dream model (provider/model-id)",
     "  YPI_DREAM_THINKING  Override dream thinking level",
     "  YPI_CALM_FILE       Explicit path for persisted /calm state",
@@ -225,7 +273,8 @@ export function buildPiLaunchPlan(
   const packageRoot = options.packageRoot ?? resolve(import.meta.dirname, "..");
   const cwd = options.cwd ?? process.cwd();
 
-  const { isolated: isolatedFlag, showYpiHelp, autoExit, rest } = stripYpiFlags(argv);
+  const flags = parseYpiFlags(argv);
+  const { isolated: isolatedFlag, showYpiHelp, autoExit, rest } = flags;
   if (showYpiHelp) {
     return { kind: "help", piBin, args: [] };
   }
@@ -249,6 +298,9 @@ export function buildPiLaunchPlan(
         ...readConfiguredPackageSources(join(cwd, ".pi", "settings.json")),
       ];
 
+  const interactive = options.interactive ?? (process.stdin.isTTY && process.stdout.isTTY);
+  const { chat, args } = planChat(flags.chat, rest, interactive, cwd, env);
+
   const injected: string[] = [
     ...(isolated && !userDisabledExtensions ? ["--no-extensions"] : []),
     ...collectExtensionArgs(packageRoot, ignoreGlobalSettings, configuredSources),
@@ -258,7 +310,8 @@ export function buildPiLaunchPlan(
   return {
     kind: "exec",
     piBin,
-    args: [...injected, ...rest],
+    args: [...injected, ...args],
+    ...(chat === undefined ? {} : { chat }),
     ...(autoExit !== undefined ? { env: { YPI_AUTO_EXIT: autoExit } } : {}),
   };
 }

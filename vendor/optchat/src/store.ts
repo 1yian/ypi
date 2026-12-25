@@ -15,12 +15,12 @@ type Write = Promise<void> | undefined;
 type Maybe<T> = T | Promise<T>;
 
 /** Cross-machine exclusivity. Implement it only if you want it: without it OptChat keeps its machine-local lock (a socket in the
- * profile, or a named pipe on Windows), so two Pis on one machine still can't share a profile. */
+ * chat, or a named pipe on Windows), so two Pis on one machine still can't share a chat. */
 export interface Lease {
-  /** Takes the profile for `holder` (who and where, shown to anyone refused), or returns the current holder.
+  /** Takes the chat for `holder` (who and where, shown to anyone refused), or returns the current holder.
    * A lease not renewed for about 30 seconds may be taken by someone else. */
-  lease(profile: string, holder: string): Promise<string | undefined>;
-  /** Renews the lease. OptChat calls it every 10 seconds while it holds the profile and only warns when it fails, so fencing is
+  lease(chat: string, holder: string): Promise<string | undefined>;
+  /** Renews the lease. OptChat calls it every 10 seconds while it holds the chat and only warns when it fails, so fencing is
    * the store's job: once its lease may have lapsed, it must refuse writes (for example with a fencing token checked on each one),
    * since a paused process cannot be trusted to stop itself in time. */
   heartbeat(): Promise<void>;
@@ -28,7 +28,7 @@ export interface Lease {
 }
 
 /** Where one memory keeps what travels between machines: its message log, summary nodes, saved view and images. Everything else
- * in a profile (runs, recovery journals, the active-memory pointer and imports, usage, settings, AGENTS.md) stays on the machine.
+ * in a chat (runs, recovery journals, the active-memory pointer and imports, usage, settings, AGENTS.md) stays on the machine.
  * Memory loads once when it opens, then works in RAM and issues every write in order. */
 export interface Store {
   load(): Maybe<Saved>;
@@ -44,7 +44,7 @@ export interface Store {
   lock?: Lease;
 }
 
-/** The one place a profile's store is chosen. A `store` setting will plug in here; until then every profile keeps its memory in files. */
+/** The one place a chat's store is chosen. A `store` setting will plug in here; until then every chat keeps its memory in files. */
 export const storeFor = (directory: string, warn: (s: string) => void = console.error): Store => new FileStore(directory, warn);
 
 export function localDay(date = new Date()) {
@@ -61,7 +61,7 @@ export function atomicWrite(file: string, text: string | Uint8Array) {
   const parent = openSync(resolve(file, '..'), 'r');
   try { fsyncSync(parent); } finally { closeSync(parent); }
 }
-const otherWriter = (file: string) => new Error(`Another process wrote ${file}. Close every other Pi on this profile and restart Pi; nothing was written.`);
+const otherWriter = (file: string) => new Error(`Another process wrote ${file}. Close every other Pi on this chat and restart Pi; nothing was written.`);
 /** With `size`, refuses to append unless the file still has that size. A last line left without its newline is ended first. A write
  * cut short is truncated away before the error is thrown. Returns the new size. */
 export function appendJson(file: string, value: unknown, size?: number) {

@@ -5,9 +5,9 @@ A user-agnostic, provider-agnostic [Pi](https://pi.dev) harness bundle packaging
 - **`pi-tiers`** (`github:1yian/pi-tiers`) - model tier routing, fallback chains, cooldown rotation, and provider policies.
 - **`pi-web-access`** - web search and content fetching.
 - **`@ff-labs/pi-fff`** - fast git-aware fuzzy file finder and grep.
-- **OptChat (`src/optchat.ts`)** - fold-mode session memory (`pi-optchat` 0.9.0 with fold-mode compaction and router-aware prompt cache marks) with a configurable compactor model or tier.
+- **OptChat (`src/optchat.ts`)** - long-term memory for each chat (`pi-optchat` 0.9.0 with router-aware prompt cache marks) with a configurable compactor model or tier.
 - **`ypi` + `ypi-light` themes (`themes/`)** - obsidian-ink dark palette with electric mint, soft violet, sky blue, amber, and coral accents designed to look sharp both in `herdr` and default terminals, plus a matching light theme for automatic light/dark switching.
-- **TUI (`src/tui.ts`)** - framed composer whose top edge says what the agent is doing (`thinking`, `writing`, `running`, `remembering`, `waiting on <provider>`); a short line separates back-to-back replies; finished tool calls collapse into one clickable line per batch while running and failed calls stay visible; a status line with the working directory (home as `~`, shortened from the left when room is short, always keeping the last folder), a labelled context bar (percent and tokens used of the model's window), average generation speed (`tok/s`), cache hit rate (CHR), cost, tier, model, and effort as a word. The speed counts output tokens, thinking included, over the time the model spends generating, never the wait for the first token, tool runs, or idle time. It averages the replies of the current turn, changes when a reply finishes, and keeps the last turn's number when idle. Profile names, problems, and background jobs only appear when there is something to say.
+- **TUI (`src/tui.ts`)** - framed composer whose top edge says what the agent is doing (`thinking`, `writing`, `running`, `remembering`, `waiting on <provider>`); a short line separates back-to-back replies; finished tool calls collapse into one clickable line per batch while running and failed calls stay visible; a status line with the working directory (home as `~`, shortened from the left when room is short, always keeping the last folder), a labelled context bar (percent and tokens used of the model's window), average generation speed (`tok/s`), cache hit rate (CHR), cost, tier, model, and effort as a word. The speed counts output tokens, thinking included, over the time the model spends generating, never the wait for the first token, tool runs, or idle time. It averages the replies of the current turn, changes when a reply finishes, and keeps the last turn's number when idle. Chat names, problems, and background jobs only appear when there is something to say.
 - **Menus (`src/hub.ts`)** - `/dream`, `/memory`, and `/tiers` (or `/ypi`) open one overlay: what each night's dream changed and whether it worked, with every memory it touched one click from reading and editing, a searchable memory browser and editor, and a full tier editor for descriptions, chains, effort, order, `auto`, and per-folder rules, usable entirely by mouse or by keyboard.
 - **Generation timeout (`src/generation-timeout.ts`)** - lets a model stay silent for up to 30 minutes mid-response (for example while Gemini writes one large tool call, which it does not stream) instead of Pi cutting the stream after its default 5 minute idle timeout and retrying the same request forever. An explicit `httpIdleTimeoutMs` in Pi settings always wins.
 - **Async Bash (`src/async-bash.ts`)** - extends Pi's `bash` tool with automatic backgrounding on foreground timeout (default 30s, max 600s) or new user input, explicit `run_in_background`, `ctrl+b` foreground backgrounding, recurring `remind_after` reminders (default 30m, max 24h, or `null` to disable), event-driven completion/failure notifications, the `task` management tool, and a below-editor strip of jobs started in the background on purpose, not commands moved there by a timeout or your input (`↓` or click to open) with live `/tasks` output.
@@ -29,6 +29,7 @@ Then just launch Pi with the full `ypi` bundle, theme, TUI, and `/calm` anywhere
 
 ```bash
 ypi
+ypi --chat main
 ypi -c
 ypi --isolated
 ypi --ypi-help
@@ -57,32 +58,50 @@ For automatic terminal light/dark switching, set `"theme": "ypi-light/ypi"` (or 
 
 Copy `templates/tiers.example.json` to `~/.pi/agent/tiers.json` and edit the provider/model chains for whatever providers you authenticate with Pi (`anthropic`, `openai`, `openai-codex`, `google`, `openrouter`, etc.), by hand or with `/tiers`.
 
-## OptChat & `/compact` (enabled by default)
+## Chats
 
-OptChat fold-mode memory is **on by default** in `ypi`:
+A chat is one thing: its messages, its model, and its memory.
 
-- **Default compactor:** `tier/compact` (`thinking: "low"`), falling back cleanly to the session's active model if no `compact` tier is configured.
-- **Auto-fold:** keeps prompt caches warm across turns and auto-folds at **the model's context limit** (measured with the provider's own token count, leaving room for one answer), or when the prompt cache expires (`foldOnCacheExpiry: true`).
-- **Immediate `/compact`:** running `/compact` immediately flushes and settles the current conversation into OptChat's zoomable memory tree using the configured compactor and resets the active prompt window.
-- **Zero lock collisions:** each session automatically binds to its own session-scoped OptChat profile under `~/.pi/agent/ypi/optchat/profiles/` (persisted across `ypi -c` / `ypi -r`, cleaned up on exit for `--no-session`). Pass `--optchat-profile <name>` or set `YPI_OPTCHAT_PROFILE=<name>` to open a named persistent profile.
-- **Memory-only (no subagent chrome):** OptChat's background subagents (`spawn` / `tell` / `models`), below-editor Agents/Usage/Activity inspector bar, and `f6` shortcut are disabled in `ypi` so you only get fold-mode memory (`zoom`, `date`, `/compact`, `/fold`).
+- **`ypi`** starts a new chat.
+- **`ypi --chat main`** opens the chat named `main` where you left it: earlier messages on screen, the last model and thinking level, and its memory. The first time, it creates the chat. It opens in the folder the chat was started in, from wherever you run it.
+- **`ypi -c`** continues the latest chat in this folder, and **`ypi -r`** lets you pick one.
+- `/new` and `/fork` inside a named chat start a separate chat without a name. A fork takes a copy of the memory with it. The named chat stays as it was.
+- A chat opens in one window at a time. A second window says who has it and closes.
+- `--chat` also works with `-p`. Workers, dreams, and `ypi -p` without `--chat` never touch a named chat.
+- To give a chat its own model, pick it once inside the chat with `/model`. Your global default stays the same.
 
-To pin a persistent named profile (for example, a long-lived assistant) or customize settings, create `<cwd>/.pi/optchat.json` or `~/.pi/agent/optchat.json` (or set `YPI_OPTCHAT_CONFIG`):
+A chat you keep for months stays quick to open. When more than about 1000 messages have piled up, ypi draws the latest 300 and leaves the rest in the chat's file and memory. The model never gets the whole file: it gets the memory, your last exchange, and what you say next.
+
+`--optchat-profile` is the old name of `--chat` and still works.
+
+## Memory and `/compact`
+
+Memory is on by default. Every message goes into a zoomable memory, so the model can look up any detail later.
+
+- **`/compact`** moves the current conversation into memory right away and gives the model a fresh start from it.
+- **Automatic compact:** the same happens on its own at the model's context limit (measured with the provider's own token count, leaving room for one answer), or when the prompt cache expires.
+- **Compactor:** `tier/compact` with `thinking: "low"`, or the chat's own model if there is no `compact` tier.
+- **`/optchat`** shows memory settings, usage, instructions, a memory browser, and imports.
+
+To change any of this, create `<cwd>/.pi/optchat.json` or `~/.pi/agent/optchat.json` (or set `YPI_OPTCHAT_CONFIG`):
 
 ```json
 {
   "enabled": true,
   "memoryHome": "~/.local/share/ypi/optchat",
-  "profile": "default",
+  "chat": "main",
   "compactorProvider": "tier",
   "compactorModel": "compact",
   "thinking": "low",
-  "mode": "fold",
-  "foldOnCacheExpiry": true
+  "compactOnCacheExpiry": true
 }
 ```
 
-Set `"foldTokens"` to fold earlier than the model limit. Set `"enabled": false` or `YPI_OPTCHAT=0` to disable OptChat.
+- `"chat"` is the chat a plain interactive `ypi` opens. Leave it out to start a new one each time. `YPI_CHAT=<name>` does the same.
+- `"compactTokens"` compacts earlier than the model's limit.
+- `"enabled": false` or `YPI_OPTCHAT=0` turns memory off.
+
+The old names `profile`, `foldTokens`, `foldOnCacheExpiry`, and `YPI_OPTCHAT_PROFILE` still work.
 
 ## Calm mode
 
@@ -102,7 +121,7 @@ Run `/calm` inside Pi to toggle zen focus mode (persisted to `~/.pi/agent/ypi-ca
 
 - **`ypi spawn --name <name> "task"`** runs a `ypi` worker, waits for it, and prints its final answer. Run it as a background bash job and the chat stays free, then wakes with the answer. Pipe a longer task in on stdin, and use `--cwd` or `--model` to choose where and with what it runs.
 - Inside [Herdr](https://herdr.dev), each worker gets a live pane in a `crew` tab, so you can watch it or type to it. The pane closes when the worker finishes. Elsewhere the worker runs without a screen.
-- **`ypi notify --from <name> "message"`** leaves a message for the chat that uses the `main` OptChat profile and wakes it. If that chat is closed, the message arrives when it next opens. Use it from cron, launchd, or any script. When the words are your own, arriving from somewhere else such as a chat app, use `--from-user <channel>` instead: the note then says it is from you and that the reply has to go back through that channel.
+- **`ypi notify --from <name> "message"`** leaves a message for the chat named `main` and wakes it. If that chat is closed, the message arrives when it next opens. Use it from cron, launchd, or any script. When the words are your own, arriving from somewhere else such as a chat app, use `--from-user <channel>` instead: the note then says it is from you and that the reply has to go back through that channel.
 
 ## Development
 
