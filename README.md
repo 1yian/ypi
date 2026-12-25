@@ -10,7 +10,7 @@ A user-agnostic, provider-agnostic [Pi](https://pi.dev) harness bundle packaging
 - **TUI (`src/tui.ts`)** - framed composer whose top edge says what the agent is doing (`thinking`, `writing`, `running`, `remembering`, `waiting on <provider>`); a short line separates back-to-back replies; finished tool calls collapse into one clickable line per batch while running and failed calls stay visible; a status line with the working directory (home as `~`, shortened from the left when room is short, always keeping the last folder), a labelled context bar (percent and tokens used of the model's window), average generation speed (`tok/s`), cache hit rate (CHR), cost, tier, model, and effort as a word. The speed counts output tokens, thinking included, over the time the model spends generating, never the wait for the first token, tool runs, or idle time. It averages the replies of the current turn, changes when a reply finishes, and keeps the last turn's number when idle. Chat names, problems, and background jobs only appear when there is something to say.
 - **Menus (`src/hub.ts`)** - `/dream`, `/memory`, and `/tiers` (or `/ypi`) open one overlay: what each night's dream changed and whether it worked, with every memory it touched one click from reading and editing, a searchable memory browser and editor, and a full tier editor for descriptions, chains, effort, order, `auto`, and per-folder rules, usable entirely by mouse or by keyboard.
 - **Generation timeout (`src/generation-timeout.ts`)** - lets a model stay silent for up to 30 minutes mid-response (for example while Gemini writes one large tool call, which it does not stream) instead of Pi cutting the stream after its default 5 minute idle timeout and retrying the same request forever. An explicit `httpIdleTimeoutMs` in Pi settings always wins.
-- **Async Bash (`src/async-bash.ts`)** - extends Pi's `bash` tool with automatic backgrounding on foreground timeout (default 30s, max 600s) or new user input, explicit `run_in_background`, `ctrl+b` foreground backgrounding, recurring `remind_after` reminders (default 30m, max 24h, or `null` to disable), event-driven completion/failure notifications, the `task` management tool, and a below-editor strip of jobs started in the background on purpose, not commands moved there by a timeout or your input (`↓` or click to open) with live `/tasks` output.
+- **Async Bash (`src/async-bash.ts`)** - extends Pi's `bash` tool with automatic backgrounding on foreground timeout (default 30s, max 600s) or new user input, explicit `run_in_background`, `ctrl+b` foreground backgrounding, recurring `remind_after` reminders (default 30m, max 24h, or `null` to disable), completion/failure notifications, the `task` management tool, and a below-editor strip of jobs started in the background on purpose, not commands moved there by a timeout or your input (`↓` or click to open) with live `/tasks` output. In a named chat, background tasks [outlive the window](#background-tasks-and-restarts).
 - **Calm Mode (`src/calm.ts`)** - `/calm` hides tool calls and thinking, and sails a small sailboat above the composer while the agent works (sails, sun, and moon need a Nerd Font).
 
 No hardcoded user paths, no hardcoded providers, no orchestrator coupling. Bring your own providers, tiers, and model credentials.
@@ -73,6 +73,22 @@ A chat is one thing: its messages, its model, and its memory.
 A chat you keep for months stays quick to open. When more than about 1000 messages have piled up, ypi draws the latest 300 and leaves the rest in the chat's file and memory. The model never gets the whole file: it gets the memory, your last exchange, and what you say next.
 
 `--optchat-profile` is the old name of `--chat` and still works.
+
+## Background tasks and restarts
+
+In a named chat, a background task belongs to the chat, not to the window. It keeps running when you quit, restart, `/reload`, or `/new`, and when the chat is killed or crashes.
+
+- When the chat reopens, its tasks are back in the strip and `/tasks` with the same id, name, command, start time, output file, and reminder, and you can stop them there.
+- A task that ended while the chat was closed is reported once, with its real exit code and the end of its output. A task whose process is gone without an exit status, for example after a reboot, is reported as lost.
+- Quitting no longer stops anything. To stop a task, use `/tasks` or ask the chat to.
+- Commands still running in the foreground end with the chat.
+- Each task's output and state live in the `tasks` folder inside the chat's own folder. Memory's git history ignores it, and only the latest 50 finished logs are kept. A running task's log grows with its output, with no size limit, also while the chat is closed.
+
+Chats without a name, including `ypi -p` and workers, keep nothing: their tasks end with them, however they end. On Windows, named chats behave the same way.
+
+Each command runs under a small shell of its own that writes the output and the exit status to files. The chat only reads those files, so a task it has just started and one it takes back after a restart work the same way. A recycled process id is never mistaken for a task, because the chat asks the task's own named pipe whether it is still there.
+
+A finished task's report waits until the chat is idle, so interrupting a reply does not throw it away.
 
 ## Memory and `/compact`
 

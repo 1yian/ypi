@@ -1,25 +1,41 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   accessSync,
+  closeSync,
   constants as fsConstants,
-  createWriteStream,
-  mkdirSync,
-  readFileSync,
-  type WriteStream,
+  existsSync,
+  fstatSync,
+  openSync,
+  readSync,
+  rmSync,
 } from "node:fs";
-import { constants as osConstants, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   DEFAULT_MAX_BYTES,
   DEFAULT_MAX_LINES,
   formatSize,
-  getShellConfig,
   truncateTail,
   type TruncationResult,
 } from "@earendil-works/pi-coding-agent";
-
-const SHELL_COMMAND_ENV_VAR = "PI_BASH_COMMAND";
+import {
+  canOutliveChat,
+  childExitCode,
+  defaultTaskOutputDir,
+  isHeldByRunner,
+  killProcessTree,
+  prepareTaskDir,
+  pruneTaskDir,
+  readExitStatus,
+  readTaskRecords,
+  removeControlFiles,
+  startRunner,
+  taskFiles,
+  writeTaskRecord,
+  type ExitStatus,
+  type TaskFiles,
+  type TaskRecord,
+} from "./task-runner.ts";
 
 export const DEFAULT_FOREGROUND_TIMEOUT_S = 30;
 export const MAX_FOREGROUND_TIMEOUT_S = 600;
@@ -31,11 +47,12 @@ const OUTPUT_TAIL_MAX_LINES = 40;
 const LIVE_OUTPUT_MAX_BYTES = 64 * 1024;
 const FOREGROUND_BUFFER_MAX_BYTES = DEFAULT_MAX_BYTES * 2;
 const EXIT_STDIO_GRACE_MS = 100;
+const POLL_MS = 100;
 const STREAM_UPDATE_THROTTLE_MS = 100;
 const MAX_RETAINED_FINISHED = 50;
 
 export type BackgroundReason = "explicit" | "timeout" | "user_input";
-type TaskStatus = "running" | "completed" | "failed" | "stopped";
+type TaskStatus = "running" | "completed" | "failed" | "stopped" | "lost";
 
 export interface TaskSnapshot {
   readonly id: string;
@@ -53,6 +70,7 @@ export interface TaskSnapshot {
   readonly exitCode: number | undefined;
   readonly errorMessage: string | undefined;
   readonly pid: number | undefined;
+  readonly kept: boolean;
 }
 
 interface TaskCompletionNotification {
@@ -121,7 +139,7 @@ interface ManagedTask {
   readonly title: string | undefined;
   readonly command: string;
   readonly cwd: string;
-  readonly outputFile: string;
+  readonly files: TaskFiles;
   readonly startedAt: number;
   lastOutputAt: number;
   endedAt: number | undefined;
@@ -129,27 +147,26 @@ interface ManagedTask {
   mode: "foreground" | "background";
   backgroundReason: BackgroundReason | undefined;
   remindAfterSeconds: number | null;
+  remindedAt: number;
   exitCode: number | undefined;
   errorMessage: string | undefined;
   pid: number | undefined;
-  notified: boolean;
-  logStream: WriteStream | undefined;
+  kept: boolean;
+  runner: ChildProcess | undefined;
+  quietSince: number | undefined;
   foregroundChunks: Buffer[];
   foregroundBytes: number;
   totalBytes: number;
   tailChunks: Buffer[];
   tailBytes: number;
   reminderTimer: ReturnType<typeof setTimeout> | undefined;
-  foregroundTimer: ReturnType<typeof setTimeout> | undefined;
-  postExitTimer: ReturnType<typeof setTimeout> | undefined;
   backgroundWaiter: ((reason: BackgroundReason) => void) | undefined;
+  onForegroundOutput: (() => void) | undefined;
+  onForegroundEnd: (() => void) | undefined;
 }
 
-function defaultTaskOutputDir(): string {
-  if (process.platform === "win32") {
-    return join(tmpdir(), "pi", "tasks");
-  }
-  return "/tmp/pi/tasks";
+export function taskReportKey(id: string, startedAt: number): string {
+  return `${id}:${startedAt}`;
 }
 
 function sanitizeOutput(text: string): string {
@@ -200,43 +217,6 @@ function validateRemindAfterSeconds(
     throw new Error(`Invalid remind_after: maximum is ${MAX_REMIND_AFTER_S} seconds`);
   }
   return value;
-}
-
-function getTaskkillPath(): string {
-  return join(process.env["SystemRoot"] ?? String.raw`C:\Windows`, "System32", "taskkill.exe");
-}
-
-function tryKillPid(pid: number, signal: NodeJS.Signals): boolean {
-  try {
-    process.kill(pid, signal);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function killProcessTree(pid: number): void {
-  if (process.platform === "win32") {
-    try {
-      const child = spawn(getTaskkillPath(), ["/F", "/T", "/PID", String(pid)], {
-        stdio: "ignore",
-        detached: true,
-        windowsHide: true,
-      });
-      child.once("error", () => undefined);
-    } catch {
-      return;
-    }
-    return;
-  }
-
-  if (process.platform === "darwin") {
-    tryKillPid(-pid, "SIGSTOP");
-  }
-
-  if (!tryKillPid(-pid, "SIGKILL")) {
-    tryKillPid(pid, "SIGKILL");
-  }
 }
 
 function boundTailPreview(raw: string): string {
@@ -313,7 +293,7 @@ function toSnapshot(task: ManagedTask): TaskSnapshot {
     title: task.title,
     command: task.command,
     cwd: task.cwd,
-    outputFile: task.outputFile,
+    outputFile: task.files.log,
     status: task.status,
     mode: task.mode,
     backgroundReason: task.backgroundReason,
@@ -324,18 +304,12 @@ function toSnapshot(task: ManagedTask): TaskSnapshot {
     exitCode: task.exitCode,
     errorMessage: task.errorMessage,
     pid: task.pid,
+    kept: task.kept,
   };
 }
 
 function readTailPreview(task: ManagedTask): string {
-  if (task.tailChunks.length > 0) {
-    return boundTailPreview(Buffer.concat(task.tailChunks).toString("utf8"));
-  }
-  try {
-    return boundTailPreview(readFileSync(task.outputFile, "utf8"));
-  } catch {
-    return "(no output)";
-  }
+  return boundTailPreview(Buffer.concat(task.tailChunks).toString("utf8"));
 }
 
 function appendRollingBuffer(
@@ -396,72 +370,103 @@ function ensureDirectoryExists(cwd: string): void {
   }
 }
 
-function closeLogStream(task: ManagedTask): Promise<void> {
-  const stream = task.logStream;
-  if (stream === undefined) return Promise.resolve();
-  task.logStream = undefined;
-  return new Promise((resolve) => {
-    if (stream.writableEnded || stream.destroyed) {
-      resolve();
-      return;
-    }
-    stream.once("finish", () => {
-      resolve();
-    });
-    stream.once("error", () => {
-      resolve();
-    });
-    stream.end();
-  });
-}
-
 function clearReminderTimer(task: ManagedTask): void {
   if (task.reminderTimer === undefined) return;
   clearTimeout(task.reminderTimer);
   task.reminderTimer = undefined;
 }
 
-function clearForegroundTimer(task: ManagedTask): void {
-  if (task.foregroundTimer === undefined) return;
-  clearTimeout(task.foregroundTimer);
-  task.foregroundTimer = undefined;
+function isAlive(task: ManagedTask): boolean {
+  const { runner } = task;
+  if (runner === undefined) return isHeldByRunner(task.files);
+  return runner.pid !== undefined && childExitCode(runner) === undefined;
 }
 
-function clearPostExitTimer(task: ManagedTask): void {
-  if (task.postExitTimer === undefined) return;
-  clearTimeout(task.postExitTimer);
-  task.postExitTimer = undefined;
+function liveExitStatus(task: ManagedTask): ExitStatus | undefined {
+  const code = task.runner === undefined ? undefined : childExitCode(task.runner);
+  return code === undefined ? undefined : { code, at: Date.now() };
 }
 
-function spawnShellProcess(
-  command: string,
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-  shellPath?: string,
-): ChildProcess {
-  const shellConfig = getShellConfig(shellPath);
-  const transport: string = shellConfig.commandTransport ?? "argv";
-  const commandFromStdin = transport === "stdin";
-  const child = spawn(
-    shellConfig.shell,
-    transport === "argv" ? [...shellConfig.args, command] : shellConfig.args,
-    {
-      cwd,
-      detached: process.platform !== "win32",
-      env: transport === "env" ? { ...env, [SHELL_COMMAND_ENV_VAR]: command } : env,
-      stdio: [commandFromStdin ? "pipe" : "ignore", "pipe", "pipe"],
-      windowsHide: true,
-    },
-  );
-  if (commandFromStdin) {
-    child.stdin?.on("error", () => undefined);
-    child.stdin?.end(command);
-  }
-  return child;
+function newTask(
+  fields: Pick<
+    ManagedTask,
+    "id" | "title" | "command" | "cwd" | "files" | "startedAt" | "remindAfterSeconds"
+  >,
+): ManagedTask {
+  return {
+    ...fields,
+    lastOutputAt: fields.startedAt,
+    endedAt: undefined,
+    status: "running",
+    mode: "foreground",
+    backgroundReason: undefined,
+    remindedAt: fields.startedAt,
+    exitCode: undefined,
+    errorMessage: undefined,
+    pid: undefined,
+    kept: false,
+    runner: undefined,
+    quietSince: undefined,
+    foregroundChunks: [],
+    foregroundBytes: 0,
+    totalBytes: 0,
+    tailChunks: [],
+    tailBytes: 0,
+    reminderTimer: undefined,
+    backgroundWaiter: undefined,
+    onForegroundOutput: undefined,
+    onForegroundEnd: undefined,
+  };
+}
+
+function adoptedTask(root: string, record: TaskRecord): ManagedTask {
+  return {
+    ...newTask({
+      id: record.id,
+      title: record.title,
+      command: record.command,
+      cwd: record.cwd,
+      files: taskFiles(root, record.id),
+      startedAt: record.startedAt,
+      remindAfterSeconds: record.remindAfterSeconds,
+    }),
+    mode: "background",
+    backgroundReason: record.backgroundReason,
+    remindedAt: record.remindedAt,
+    pid: record.pid,
+    kept: true,
+  };
+}
+
+function writeRecordOf(task: ManagedTask): void {
+  if (!task.kept || task.pid === undefined || task.backgroundReason === undefined) return;
+  writeTaskRecord(task.files, {
+    id: task.id,
+    title: task.title,
+    command: task.command,
+    cwd: task.cwd,
+    pid: task.pid,
+    startedAt: task.startedAt,
+    remindedAt: task.remindedAt,
+    remindAfterSeconds: task.remindAfterSeconds,
+    backgroundReason: task.backgroundReason,
+  });
+}
+
+function stopRunning(task: ManagedTask): void {
+  task.status = "stopped";
+  task.endedAt = Date.now();
+  clearReminderTimer(task);
+  if (task.pid !== undefined && isAlive(task)) killProcessTree(task.pid);
+  removeControlFiles(task.files);
+  task.kept = false;
+  task.runner?.stdin?.end();
 }
 
 export class AsyncBashManager {
-  private readonly outputDir: string;
+  private root: string;
+  private insideChat = false;
+  private poller: ReturnType<typeof setInterval> | undefined;
   private readonly defaultForegroundTimeoutSeconds: number;
   private readonly defaultRemindAfterSeconds: number;
   private readonly onNotification: ((notification: TaskNotification) => void) | undefined;
@@ -471,7 +476,7 @@ export class AsyncBashManager {
   private shuttingDown = false;
 
   public constructor(options: AsyncBashManagerOptions = {}) {
-    this.outputDir = options.outputDir ?? defaultTaskOutputDir();
+    this.root = options.outputDir ?? defaultTaskOutputDir();
     this.defaultForegroundTimeoutSeconds =
       options.defaultForegroundTimeoutSeconds ?? DEFAULT_FOREGROUND_TIMEOUT_S;
     this.defaultRemindAfterSeconds = options.defaultRemindAfterSeconds ?? DEFAULT_REMIND_AFTER_S;
@@ -483,7 +488,9 @@ export class AsyncBashManager {
   private allocateId(): string {
     for (let attempt = 0; attempt < 32; attempt += 1) {
       const candidate = randomBytes(3).toString("hex");
-      if (!this.tasks.has(candidate)) return candidate;
+      if (!this.tasks.has(candidate) && !existsSync(taskFiles(this.root, candidate).log)) {
+        return candidate;
+      }
     }
     return `${Date.now().toString(16)}${randomBytes(2).toString("hex")}`;
   }
@@ -499,16 +506,116 @@ export class AsyncBashManager {
     this.onTasksChanged(count);
   }
 
-  private openLogStream(task: ManagedTask): WriteStream {
-    if (task.logStream !== undefined) return task.logStream;
-    mkdirSync(this.outputDir, { recursive: true, mode: 0o700 });
-    const stream = createWriteStream(task.outputFile, { flags: "a", mode: 0o600 });
-    stream.on("error", () => undefined);
-    for (const chunk of task.foregroundChunks) {
-      stream.write(chunk);
+  private syncPoller(): void {
+    const running = [...this.tasks.values()].some((task) => task.status === "running");
+    if (running && !this.shuttingDown) {
+      this.poller ??= setInterval(() => {
+        for (const task of this.tasks.values()) this.observe(task);
+      }, POLL_MS);
+      this.poller.unref();
+      return;
     }
-    task.logStream = stream;
-    return stream;
+    clearInterval(this.poller);
+    this.poller = undefined;
+  }
+
+  private readOutput(task: ManagedTask): boolean {
+    let fd: number | undefined;
+    try {
+      fd = openSync(task.files.log, "r");
+      const { size, mtimeMs } = fstatSync(fd);
+      if (size === task.totalBytes) return false;
+      if (size < task.totalBytes) task.totalBytes = 0;
+      const start = Math.max(task.totalBytes, size - FOREGROUND_BUFFER_MAX_BYTES);
+      const buffer = Buffer.alloc(size - start);
+      const chunk = buffer.subarray(0, readSync(fd, buffer, 0, buffer.length, start));
+      task.totalBytes = size;
+      task.lastOutputAt = Math.max(task.startedAt, mtimeMs);
+      task.tailBytes = appendRollingBuffer(
+        task.tailChunks,
+        task.tailBytes,
+        chunk,
+        LIVE_OUTPUT_MAX_BYTES,
+      );
+      if (task.mode === "foreground") {
+        task.foregroundBytes = appendRollingBuffer(
+          task.foregroundChunks,
+          task.foregroundBytes,
+          chunk,
+          FOREGROUND_BUFFER_MAX_BYTES,
+        );
+        task.onForegroundOutput?.();
+      }
+      this.onTaskOutput?.(task.id);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  }
+
+  private observe(task: ManagedTask): void {
+    if (task.status !== "running" || this.shuttingDown) return;
+    const grew = this.readOutput(task);
+    const alive = isAlive(task);
+    let exit = readExitStatus(task.files);
+    if (exit === undefined) {
+      if (alive) return;
+      exit = readExitStatus(task.files) ?? liveExitStatus(task);
+    }
+    if (alive) {
+      if (grew || task.quietSince === undefined) task.quietSince = Date.now();
+      if (Date.now() - task.quietSince < EXIT_STDIO_GRACE_MS) return;
+    }
+    this.readOutput(task);
+    this.finalize(task, exit);
+  }
+
+  private finalize(task: ManagedTask, exit: ExitStatus | undefined): void {
+    const lost = exit === undefined && task.errorMessage === undefined;
+    task.endedAt = exit?.at ?? (lost ? task.lastOutputAt : Date.now());
+    task.exitCode = exit?.code;
+    if (lost) {
+      task.status = "lost";
+      task.errorMessage =
+        "The process is gone and left no exit status. It was killed, or the machine restarted.";
+    } else {
+      task.status = exit?.code === 0 && task.errorMessage === undefined ? "completed" : "failed";
+    }
+    clearReminderTimer(task);
+    if (!task.kept) removeControlFiles(task.files);
+    task.runner?.stdin?.end();
+    this.emitRunningCount();
+    this.pruneFinishedTasks();
+    this.syncPoller();
+    if (task.mode === "foreground") {
+      task.onForegroundEnd?.();
+      return;
+    }
+    const snapshot = toSnapshot(task);
+    const outputTail = readTailPreview(task);
+    const xml = formatNotificationXml(snapshot, outputTail);
+    this.onNotification?.({ kind: "completion", task: snapshot, outputTail, xml });
+  }
+
+  private keep(task: ManagedTask): void {
+    if (!this.insideChat || !canOutliveChat() || task.pid === undefined) return;
+    task.kept = true;
+    writeRecordOf(task);
+    task.runner?.stdin?.write("keep\n");
+  }
+
+  private moveToBackground(task: ManagedTask, reason: BackgroundReason): TaskSnapshot {
+    task.mode = "background";
+    task.backgroundReason = reason;
+    task.foregroundChunks = [];
+    task.foregroundBytes = 0;
+    task.remindedAt = Date.now();
+    this.keep(task);
+    this.armReminderTimer(task);
+    this.emitRunningCount();
+    return toSnapshot(task);
   }
 
   private armReminderTimer(task: ManagedTask): void {
@@ -521,59 +628,73 @@ export class AsyncBashManager {
     ) {
       return;
     }
-    const intervalMs = Math.round(task.remindAfterSeconds * 1000);
-    task.reminderTimer = setTimeout(() => {
-      task.reminderTimer = undefined;
-      if (
-        this.shuttingDown ||
-        task.status !== "running" ||
-        task.mode !== "background" ||
-        task.remindAfterSeconds === null
-      ) {
-        return;
-      }
-      const snapshot = toSnapshot(task);
-      const outputTail = readTailPreview(task);
-      const xml = formatReminderXml(snapshot, outputTail, Date.now());
-      this.onNotification?.({ kind: "reminder", task: snapshot, outputTail, xml });
-      this.armReminderTimer(task);
-    }, intervalMs);
+    const due = task.remindedAt + task.remindAfterSeconds * 1000;
+    const wait = Math.round(due - Date.now());
+    task.reminderTimer = setTimeout(
+      () => {
+        task.reminderTimer = undefined;
+        this.observe(task);
+        if (task.status !== "running" || this.shuttingDown) return;
+        const firedAt = Date.now();
+        task.remindedAt = firedAt;
+        writeRecordOf(task);
+        const snapshot = toSnapshot(task);
+        const outputTail = readTailPreview(task);
+        const xml = formatReminderXml(snapshot, outputTail, firedAt);
+        this.onNotification?.({ kind: "reminder", task: snapshot, outputTail, xml });
+        this.armReminderTimer(task);
+      },
+      Math.max(0, wait),
+    );
     task.reminderTimer.unref();
   }
 
   private pruneFinishedTasks(): void {
-    const finished: ManagedTask[] = [];
-    for (const task of this.tasks.values()) {
-      if (task.status !== "running") finished.push(task);
-    }
-    if (finished.length <= MAX_RETAINED_FINISHED) return;
-    const sorted = finished.toSorted(
-      (a, b) => (a.endedAt ?? a.startedAt) - (b.endedAt ?? b.startedAt),
+    const finished = [...this.tasks.values()].filter(
+      (task) => task.status !== "running" && !task.kept,
     );
-    const overflow = sorted.length - MAX_RETAINED_FINISHED;
-    for (let i = 0; i < overflow; i += 1) {
-      const victim = sorted[i];
-      if (victim !== undefined) this.tasks.delete(victim.id);
+    const excess = finished.length - MAX_RETAINED_FINISHED;
+    for (const task of finished.slice(0, Math.max(0, excess))) {
+      this.tasks.delete(task.id);
     }
   }
 
-  public hasForegroundTasks(): boolean {
-    for (const task of this.tasks.values()) {
-      if (task.status === "running" && task.mode === "foreground") return true;
+  public openChat(chatDir: string, reported: ReadonlySet<string> | undefined): void {
+    this.root = join(chatDir, "tasks");
+    this.insideChat = true;
+    prepareTaskDir(this.root, true);
+    if (reported === undefined || !canOutliveChat()) return;
+    const adopted: ManagedTask[] = [];
+    for (const record of readTaskRecords(this.root)) {
+      if (this.tasks.has(record.id)) continue;
+      if (reported.has(taskReportKey(record.id, record.startedAt))) {
+        removeControlFiles(taskFiles(this.root, record.id));
+        continue;
+      }
+      const task = adoptedTask(this.root, record);
+      this.tasks.set(task.id, task);
+      adopted.push(task);
     }
-    return false;
+    pruneTaskDir(this.root);
+    for (const task of adopted) {
+      this.observe(task);
+      this.armReminderTimer(task);
+    }
+    this.emitRunningCount();
+    this.syncPoller();
   }
 
-  public backgroundForegroundTasks(reason: BackgroundReason): readonly TaskSnapshot[] {
-    const backgrounded: TaskSnapshot[] = [];
+  public hasUnreported(): boolean {
+    return [...this.tasks.values()].some((task) => task.kept && task.status !== "running");
+  }
+
+  public acknowledge(reported: ReadonlySet<string>): void {
     for (const task of this.tasks.values()) {
-      if (task.status !== "running" || task.mode !== "foreground") continue;
-      const waiter = task.backgroundWaiter;
-      if (waiter === undefined) continue;
-      waiter(reason);
-      backgrounded.push(toSnapshot(task));
+      if (!task.kept || task.status === "running") continue;
+      if (!reported.has(taskReportKey(task.id, task.startedAt))) continue;
+      removeControlFiles(task.files);
+      task.kept = false;
     }
-    return backgrounded;
   }
 
   public listTasks(): readonly TaskSnapshot[] {
@@ -587,42 +708,49 @@ export class AsyncBashManager {
       });
   }
 
-  public stopTask(id: string): TaskSnapshot {
+  public hasForegroundTasks(): boolean {
+    return [...this.tasks.values()].some(
+      (task) => task.status === "running" && task.mode === "foreground",
+    );
+  }
+
+  public backgroundForegroundTasks(reason: BackgroundReason): void {
+    for (const task of this.tasks.values()) {
+      if (task.status === "running" && task.mode === "foreground") {
+        task.backgroundWaiter?.(reason);
+      }
+    }
+  }
+
+  private requireTask(id: string): ManagedTask {
     const task = this.tasks.get(id);
-    if (task === undefined) {
-      throw new Error(`Unknown task ID: ${id}`);
-    }
-    if (task.status !== "running") {
-      return toSnapshot(task);
-    }
-    task.status = "stopped";
-    task.endedAt = Date.now();
-    task.notified = true;
-    clearReminderTimer(task);
-    clearForegroundTimer(task);
-    clearPostExitTimer(task);
-    if (task.pid !== undefined) {
-      killProcessTree(task.pid);
-    }
-    void closeLogStream(task);
+    if (task === undefined) throw new Error(`Unknown task ID: ${id}`);
+    this.observe(task);
+    return task;
+  }
+
+  public stopTask(id: string): TaskSnapshot {
+    const task = this.requireTask(id);
+    if (task.status !== "running") return toSnapshot(task);
+    stopRunning(task);
     this.emitRunningCount();
     this.pruneFinishedTasks();
+    this.syncPoller();
     return toSnapshot(task);
   }
 
   public updateReminder(id: string, remindAfter: number | null): TaskSnapshot {
-    const task = this.tasks.get(id);
-    if (task === undefined) {
-      throw new Error(`Unknown task ID: ${id}`);
-    }
+    const task = this.requireTask(id);
     if (task.status !== "running") {
       throw new Error(`Task ${id} is not running (status: ${task.status})`);
     }
-    const validated = validateRemindAfterSeconds(remindAfter, this.defaultRemindAfterSeconds);
-    task.remindAfterSeconds = validated;
-    if (task.mode === "background") {
-      this.armReminderTimer(task);
-    }
+    task.remindAfterSeconds = validateRemindAfterSeconds(
+      remindAfter,
+      this.defaultRemindAfterSeconds,
+    );
+    task.remindedAt = Date.now();
+    writeRecordOf(task);
+    this.armReminderTimer(task);
     return toSnapshot(task);
   }
 
@@ -630,18 +758,16 @@ export class AsyncBashManager {
     this.shuttingDown = true;
     for (const task of this.tasks.values()) {
       clearReminderTimer(task);
-      clearForegroundTimer(task);
-      clearPostExitTimer(task);
-      if (task.status === "running") {
-        task.status = "stopped";
-        task.endedAt = Date.now();
-        task.notified = true;
-        if (task.pid !== undefined) {
-          killProcessTree(task.pid);
-        }
+      if (task.status !== "running") continue;
+      if (task.kept) {
+        task.runner?.stdin?.end();
+        task.runner?.unref();
+      } else {
+        stopRunning(task);
+        task.onForegroundEnd?.();
       }
-      void closeLogStream(task);
     }
+    this.syncPoller();
     this.emitRunningCount();
   }
 
@@ -649,72 +775,53 @@ export class AsyncBashManager {
     if (options.signal?.aborted === true) {
       return Promise.reject(new Error("Command aborted"));
     }
+    let foregroundTimeoutSeconds: number;
+    let task: ManagedTask;
     try {
       ensureDirectoryExists(options.cwd);
-    } catch (error) {
-      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
-    }
-
-    let foregroundTimeoutSeconds: number;
-    let remindAfterSeconds: number | null;
-    try {
       foregroundTimeoutSeconds = resolveForegroundTimeoutSeconds(
         options.timeout,
         this.defaultForegroundTimeoutSeconds,
       );
-      remindAfterSeconds = validateRemindAfterSeconds(
+      const remindAfterSeconds = validateRemindAfterSeconds(
         options.remindAfter,
         this.defaultRemindAfterSeconds,
       );
+      prepareTaskDir(this.root, this.insideChat);
+      const id = this.allocateId();
+      task = newTask({
+        id,
+        title: options.title,
+        command: options.command,
+        cwd: options.cwd,
+        files: taskFiles(this.root, id),
+        startedAt: Date.now(),
+        remindAfterSeconds,
+      });
+      task.runner = startRunner({
+        files: task.files,
+        command: options.command,
+        cwd: options.cwd,
+        env: options.env,
+        shellPath: options.shellPath,
+      });
     } catch (error) {
       return Promise.reject(error instanceof Error ? error : new Error(String(error)));
     }
-    const runInBackground = options.runInBackground === true;
 
-    const now = Date.now();
-    const id = this.allocateId();
-    const task: ManagedTask = {
-      id,
-      title: options.title,
-      command: options.command,
-      cwd: options.cwd,
-      outputFile: join(this.outputDir, `${id}.log`),
-      startedAt: now,
-      lastOutputAt: now,
-      endedAt: undefined,
-      status: "running",
-      mode: runInBackground ? "background" : "foreground",
-      backgroundReason: runInBackground ? "explicit" : undefined,
-      remindAfterSeconds,
-      exitCode: undefined,
-      errorMessage: undefined,
-      pid: undefined,
-      notified: false,
-      logStream: undefined,
-      foregroundChunks: [],
-      foregroundBytes: 0,
-      totalBytes: 0,
-      tailChunks: [],
-      tailBytes: 0,
-      reminderTimer: undefined,
-      foregroundTimer: undefined,
-      postExitTimer: undefined,
-      backgroundWaiter: undefined,
-    };
+    this.tasks.set(task.id, task);
+    task.pid = task.runner.pid;
+    task.runner.once("exit", () => {
+      this.observe(task);
+    });
+    task.runner.once("error", (error) => {
+      task.errorMessage = error.message;
+      this.observe(task);
+    });
+    this.syncPoller();
 
-    this.tasks.set(id, task);
-    if (runInBackground) {
-      this.openLogStream(task);
-    }
-
-    const child = spawnShellProcess(options.command, options.cwd, options.env, options.shellPath);
-    task.pid = child.pid;
-
-    if (runInBackground) {
-      this.attachBackgroundLifecycle(task, child);
-      this.armReminderTimer(task);
-      this.emitRunningCount();
-      const snapshot = toSnapshot(task);
+    if (options.runInBackground === true) {
+      const snapshot = this.moveToBackground(task, "explicit");
       return Promise.resolve({
         kind: "backgrounded",
         task: snapshot,
@@ -724,7 +831,7 @@ export class AsyncBashManager {
     }
 
     this.emitRunningCount();
-    return this.runForeground(task, child, foregroundTimeoutSeconds, options);
+    return this.runForeground(task, foregroundTimeoutSeconds, options);
   }
 
   public getTaskLiveOutput(
@@ -732,291 +839,112 @@ export class AsyncBashManager {
   ): { readonly text: string; readonly truncated: boolean } | undefined {
     const task = this.tasks.get(id);
     if (task === undefined) return undefined;
-    if (task.tailChunks.length === 0) {
-      return { text: "", truncated: false };
-    }
     return {
       text: Buffer.concat(task.tailChunks).toString("utf8"),
       truncated: task.totalBytes > task.tailBytes,
     };
   }
 
-  private recordChunk(task: ManagedTask, chunk: Buffer): void {
-    task.lastOutputAt = Date.now();
-    task.totalBytes += chunk.length;
-    task.tailBytes = appendRollingBuffer(
-      task.tailChunks,
-      task.tailBytes,
-      chunk,
-      LIVE_OUTPUT_MAX_BYTES,
-    );
-    if (task.logStream !== undefined) {
-      task.logStream.write(chunk);
-    } else if (task.totalBytes > DEFAULT_MAX_BYTES) {
-      const stream = this.openLogStream(task);
-      stream.write(chunk);
-    }
-    if (task.mode === "foreground") {
-      task.foregroundBytes = appendRollingBuffer(
-        task.foregroundChunks,
-        task.foregroundBytes,
-        chunk,
-        FOREGROUND_BUFFER_MAX_BYTES,
-      );
-    }
-    this.onTaskOutput?.(task.id);
-  }
-
-  private async emitCompletionAfterClose(task: ManagedTask): Promise<void> {
-    await closeLogStream(task);
-    if (this.shuttingDown || task.notified) return;
-    task.notified = true;
-    const snapshot = toSnapshot(task);
-    const outputTail = readTailPreview(task);
-    const xml = formatNotificationXml(snapshot, outputTail);
-    this.onNotification?.({ kind: "completion", task: snapshot, outputTail, xml });
-  }
-
-  private finalizeBackgroundTask(
-    task: ManagedTask,
-    exitCode: number | undefined,
-    errorMessage: string | undefined,
-  ): void {
-    if (task.status !== "running") return;
-    task.endedAt = Date.now();
-    task.exitCode = exitCode;
-    task.errorMessage = errorMessage;
-    task.status = exitCode === 0 && errorMessage === undefined ? "completed" : "failed";
-    clearReminderTimer(task);
-    clearPostExitTimer(task);
-    this.emitRunningCount();
-    this.pruneFinishedTasks();
-    void this.emitCompletionAfterClose(task);
-  }
-
-  private attachBackgroundLifecycle(task: ManagedTask, child: ChildProcess): void {
-    let exited = false;
-    let resolvedCode: number | undefined;
-    let stdoutEnded = child.stdout === null;
-    let stderrEnded = child.stderr === null;
-
-    const finalize = (code: number | undefined, errorMessage?: string): void => {
-      if (task.status !== "running") return;
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-      this.finalizeBackgroundTask(task, code, errorMessage);
-    };
-
-    const armGrace = (): void => {
-      clearPostExitTimer(task);
-      task.postExitTimer = setTimeout(() => {
-        task.postExitTimer = undefined;
-        finalize(resolvedCode);
-      }, EXIT_STDIO_GRACE_MS);
-      task.postExitTimer.unref();
-    };
-
-    const onChunk = (data: Buffer): void => {
-      this.recordChunk(task, data);
-      if (exited && task.status === "running") armGrace();
-    };
-
-    child.stdout?.on("data", onChunk);
-    child.stderr?.on("data", onChunk);
-    child.stdout?.once("end", () => {
-      stdoutEnded = true;
-      if (exited && stderrEnded) finalize(resolvedCode);
-    });
-    child.stderr?.once("end", () => {
-      stderrEnded = true;
-      if (exited && stdoutEnded) finalize(resolvedCode);
-    });
-    child.once("error", (error) => {
-      finalize(undefined, error.message);
-    });
-    child.once("exit", (code, signal) => {
-      exited = true;
-      resolvedCode = code ?? (signal !== null ? 128 + (osConstants.signals[signal] ?? 0) : 1);
-      if (stdoutEnded && stderrEnded) {
-        finalize(resolvedCode);
-      } else {
-        armGrace();
-      }
-    });
-    child.once("close", (code, signal) => {
-      const finalCode =
-        code ?? (signal !== null ? 128 + (osConstants.signals[signal] ?? 0) : (resolvedCode ?? 1));
-      finalize(finalCode);
-    });
-  }
-
   private runForeground(
     task: ManagedTask,
-    child: ChildProcess,
     timeoutSeconds: number,
     options: RunBashOptions,
   ): Promise<BashExecutionResult> {
     const startedPerf = performance.now();
     return new Promise<BashExecutionResult>((resolve, reject) => {
-      let settledForeground = false;
-      let exited = false;
-      let resolvedCode: number | undefined;
-      let stdoutEnded = child.stdout === null;
-      let stderrEnded = child.stderr === null;
       let updateTimer: ReturnType<typeof setTimeout> | undefined;
-      let updateDirty = false;
       let lastUpdateAt = 0;
+      const foregroundTimer = setTimeout(
+        () => {
+          task.backgroundWaiter?.("timeout");
+        },
+        Math.round(timeoutSeconds * 1000),
+      );
+      foregroundTimer.unref();
 
-      const clearUpdateTimer = (): void => {
-        if (updateTimer !== undefined) {
-          clearTimeout(updateTimer);
-          updateTimer = undefined;
-        }
-      };
+      const collected = (): string => Buffer.concat(task.foregroundChunks).toString("utf8");
 
       const emitUpdate = (): void => {
-        if (options.onUpdate === undefined || !updateDirty || settledForeground) return;
-        updateDirty = false;
+        updateTimer = undefined;
         lastUpdateAt = Date.now();
-        const raw = Buffer.concat(task.foregroundChunks).toString("utf8");
+        const hasFullOutput = task.totalBytes > DEFAULT_MAX_BYTES;
         const formatted = formatCompletedOutput(
-          raw,
-          task.logStream !== undefined ? task.outputFile : undefined,
+          collected(),
+          hasFullOutput ? task.files.log : undefined,
         );
-        options.onUpdate({
+        options.onUpdate?.({
           text: formatted.text,
           truncation: formatted.truncation,
           fullOutputPath:
-            formatted.truncation !== undefined && task.logStream !== undefined
-              ? task.outputFile
-              : undefined,
+            formatted.truncation !== undefined && hasFullOutput ? task.files.log : undefined,
         });
       };
 
       const scheduleUpdate = (): void => {
-        if (options.onUpdate === undefined || settledForeground) return;
-        updateDirty = true;
+        if (options.onUpdate === undefined || updateTimer !== undefined) return;
         const delay = STREAM_UPDATE_THROTTLE_MS - (Date.now() - lastUpdateAt);
         if (delay <= 0) {
-          clearUpdateTimer();
           emitUpdate();
           return;
         }
-        if (updateTimer === undefined) {
-          updateTimer = setTimeout(() => {
-            updateTimer = undefined;
-            emitUpdate();
-          }, delay);
-          updateTimer.unref();
-        }
+        updateTimer = setTimeout(emitUpdate, delay);
+        updateTimer.unref();
       };
 
-      let detachAbort: (() => void) | undefined;
-
-      const detachForegroundHooks = (): void => {
-        clearForegroundTimer(task);
-        clearUpdateTimer();
-        task.backgroundWaiter = undefined;
-        detachAbort?.();
-        detachAbort = undefined;
-      };
-
-      const onAbort = (): void => {
-        if (settledForeground || task.mode !== "foreground") return;
-        settledForeground = true;
-        detachForegroundHooks();
-        task.status = "stopped";
-        task.endedAt = Date.now();
-        task.notified = true;
-        clearPostExitTimer(task);
-        if (task.pid !== undefined) {
-          killProcessTree(task.pid);
-        }
-        void closeLogStream(task);
+      const stopOnAbort = (): void => {
+        this.readOutput(task);
+        stopRunning(task);
         this.emitRunningCount();
         this.pruneFinishedTasks();
-        const raw = Buffer.concat(task.foregroundChunks).toString("utf8");
-        const partial = sanitizeOutput(raw).trimEnd();
-        reject(new Error(partial.length > 0 ? `${partial}\n\nCommand aborted` : "Command aborted"));
+        this.syncPoller();
+        task.onForegroundEnd?.();
       };
 
-      const resolveAfterClose = async (
-        code: number | undefined,
-        errorMessage: string | undefined,
-        raw: string,
-        hadFullOutputFile: boolean,
-      ): Promise<void> => {
-        await closeLogStream(task);
-        if (errorMessage !== undefined) {
-          reject(new Error(errorMessage));
+      const detach = (): void => {
+        clearTimeout(foregroundTimer);
+        clearTimeout(updateTimer);
+        task.backgroundWaiter = undefined;
+        task.onForegroundOutput = undefined;
+        task.onForegroundEnd = undefined;
+        options.signal?.removeEventListener("abort", stopOnAbort);
+      };
+
+      const aborted = (): Error => {
+        const partial = sanitizeOutput(collected()).trimEnd();
+        return new Error(partial.length > 0 ? `${partial}\n\nCommand aborted` : "Command aborted");
+      };
+
+      const complete = (): void => {
+        detach();
+        if (task.status === "stopped") {
+          reject(aborted());
           return;
         }
-        const finalCode = code ?? 1;
-        const formatted = formatCompletedOutput(
-          raw,
-          hadFullOutputFile ? task.outputFile : undefined,
-        );
-        const wallTimeSeconds = Math.round((performance.now() - startedPerf) / 100) / 10;
-        const text =
-          finalCode !== 0
-            ? `${formatted.text}\n\nCommand exited with code ${finalCode}`
-            : formatted.text;
+        const raw = collected();
+        if (task.errorMessage !== undefined) {
+          reject(new Error(task.errorMessage));
+          return;
+        }
+        const exitCode = task.exitCode ?? 1;
+        const full = formatCompletedOutput(raw, task.files.log);
+        const keepLog = full.truncation !== undefined || task.totalBytes > DEFAULT_MAX_BYTES;
+        if (!keepLog) rmSync(task.files.log, { force: true });
         resolve({
           kind: "completed",
-          text,
-          exitCode: finalCode,
-          isError: finalCode !== 0,
-          truncation: formatted.truncation,
-          fullOutputPath:
-            formatted.truncation !== undefined && hadFullOutputFile ? task.outputFile : undefined,
-          wallTimeSeconds,
+          text: exitCode === 0 ? full.text : `${full.text}\n\nCommand exited with code ${exitCode}`,
+          exitCode,
+          isError: exitCode !== 0,
+          truncation: full.truncation,
+          fullOutputPath: full.truncation === undefined ? undefined : task.files.log,
+          wallTimeSeconds: Math.round((performance.now() - startedPerf) / 100) / 10,
         });
       };
 
-      const finalizeProcess = (code: number | undefined, errorMessage?: string): void => {
-        clearPostExitTimer(task);
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-
-        if (task.mode === "background") {
-          this.finalizeBackgroundTask(task, code, errorMessage);
-          return;
-        }
-
-        if (settledForeground) return;
-        settledForeground = true;
-        detachForegroundHooks();
-
-        if (task.status !== "running") {
-          reject(new Error("Command aborted"));
-          return;
-        }
-
-        task.endedAt = Date.now();
-        task.exitCode = code;
-        task.errorMessage = errorMessage;
-        task.status = code === 0 && errorMessage === undefined ? "completed" : "failed";
-        task.notified = true;
-        this.emitRunningCount();
-        this.pruneFinishedTasks();
-
-        const raw = Buffer.concat(task.foregroundChunks).toString("utf8");
-        const hadFullOutputFile = task.logStream !== undefined;
-        void resolveAfterClose(code, errorMessage, raw, hadFullOutputFile);
-      };
-
-      const transitionToBackground = (reason: BackgroundReason): void => {
-        if (settledForeground || task.status !== "running") return;
-        settledForeground = true;
-        detachForegroundHooks();
-        task.mode = "background";
-        task.backgroundReason = reason;
-        this.openLogStream(task);
-        task.foregroundChunks = [];
-        task.foregroundBytes = 0;
-        this.armReminderTimer(task);
-        this.emitRunningCount();
-        const snapshot = toSnapshot(task);
+      task.onForegroundOutput = scheduleUpdate;
+      task.onForegroundEnd = complete;
+      task.backgroundWaiter = (reason) => {
+        detach();
+        const snapshot = this.moveToBackground(task, reason);
         resolve({
           kind: "backgrounded",
           task: snapshot,
@@ -1024,71 +952,7 @@ export class AsyncBashManager {
           xml: formatBackgroundedXml(snapshot, reason),
         });
       };
-
-      const armGrace = (): void => {
-        clearPostExitTimer(task);
-        task.postExitTimer = setTimeout(() => {
-          task.postExitTimer = undefined;
-          finalizeProcess(resolvedCode);
-        }, EXIT_STDIO_GRACE_MS);
-        task.postExitTimer.unref();
-      };
-
-      task.backgroundWaiter = transitionToBackground;
-      if (options.signal !== undefined) {
-        options.signal.addEventListener("abort", onAbort, { once: true });
-        detachAbort = () => {
-          options.signal?.removeEventListener("abort", onAbort);
-        };
-      }
-
-      task.foregroundTimer = setTimeout(
-        () => {
-          task.foregroundTimer = undefined;
-          transitionToBackground("timeout");
-        },
-        Math.round(timeoutSeconds * 1000),
-      );
-      task.foregroundTimer.unref();
-
-      const onChunk = (data: Buffer): void => {
-        this.recordChunk(task, data);
-        if (task.mode === "foreground") {
-          scheduleUpdate();
-        }
-        if (exited && task.status === "running") {
-          armGrace();
-        }
-      };
-
-      child.stdout?.on("data", onChunk);
-      child.stderr?.on("data", onChunk);
-      child.stdout?.once("end", () => {
-        stdoutEnded = true;
-        if (exited && stderrEnded) finalizeProcess(resolvedCode);
-      });
-      child.stderr?.once("end", () => {
-        stderrEnded = true;
-        if (exited && stdoutEnded) finalizeProcess(resolvedCode);
-      });
-      child.once("error", (error) => {
-        finalizeProcess(undefined, error.message);
-      });
-      child.once("exit", (code, signal) => {
-        exited = true;
-        resolvedCode = code ?? (signal !== null ? 128 + (osConstants.signals[signal] ?? 0) : 1);
-        if (stdoutEnded && stderrEnded) {
-          finalizeProcess(resolvedCode);
-        } else {
-          armGrace();
-        }
-      });
-      child.once("close", (code, signal) => {
-        const finalCode =
-          code ??
-          (signal !== null ? 128 + (osConstants.signals[signal] ?? 0) : (resolvedCode ?? 1));
-        finalizeProcess(finalCode);
-      });
+      options.signal?.addEventListener("abort", stopOnAbort, { once: true });
     });
   }
 }

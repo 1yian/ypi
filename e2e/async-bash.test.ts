@@ -47,6 +47,7 @@ import {
   type TaskNotification,
 } from "../src/async-bash-manager.ts";
 import { TASKS_WIDGET_KEY } from "../src/async-bash-ui.ts";
+import { NAMED_CHAT_OPENED_EVENT } from "../src/config.ts";
 import { TASK_NOTIFICATION_CUSTOM_TYPE, TASK_REMINDER_CUSTOM_TYPE } from "../src/async-bash.ts";
 
 const ROOT = resolvePath(import.meta.dirname, "..");
@@ -574,6 +575,7 @@ async function createExtensionHarness(
     executeBash(
       params: {
         readonly command: string;
+        readonly title?: string;
         readonly timeout?: number;
         readonly run_in_background?: boolean;
         readonly remind_after?: number | null;
@@ -1358,6 +1360,62 @@ void test("Claude Code-style TUI shows below-editor strip, live output panel via
     await harness.executeTask({ action: "stop", id: fgId });
 
     await harness.runner.emit({ type: "session_shutdown", reason: "quit" });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+void test("a reopened chat shows its tasks in the strip and /tasks, and can stop them there", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ypi-ab-reopen-"));
+  const opened = { dir: join(dir, "chat"), hasUI: true };
+  const pidFile = join(dir, "pid");
+  try {
+    const before = await createExtensionHarness(dir);
+    before.eventBus.emit(NAMED_CHAT_OPENED_EVENT, opened);
+    const started = await before.executeBash({
+      command: `echo $$ > ${pidFile}; echo still-here; sleep 60`,
+      title: "long haul",
+      run_in_background: true,
+      remind_after: 900,
+    });
+    const id = extractTag(extractText(started.content), "id");
+    const outputFile = extractTag(extractText(started.content), "output_file");
+    assert.ok(outputFile.startsWith(join(dir, "chat", "tasks")));
+    await waitForCondition(() => existsSync(pidFile) && readFileSync(pidFile, "utf8") !== "");
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    await before.runner.emit({ type: "session_shutdown", reason: "quit" });
+    assert.ok(isPidAlive(pid));
+
+    const after = await createExtensionHarness(dir);
+    after.eventBus.emit(NAMED_CHAT_OPENED_EVENT, opened);
+    assert.match(after.renderTasksWidget(100) ?? "", /long haul/u, "the strip has it again");
+    const list = await after.executeTask({ action: "list" });
+    const listed = extractText(list.content);
+    for (const part of [id, "remind=900s", outputFile]) assert.ok(listed.includes(part), listed);
+
+    const command = after.runner.getCommand("tasks");
+    assert.ok(command !== undefined);
+    const closed = command.handler("", after.runner.createCommandContext());
+    await waitForCondition(() => after.getActivePanel() !== undefined);
+    const panel = after.getActivePanel()?.component;
+    assert.ok(panel !== undefined);
+    const screen = (): string =>
+      panel
+        .render(100)
+        .map((line) => stripTerminalSequences(line))
+        .join("\n");
+    assert.match(screen(), /long haul/u);
+    panel.handleInput?.("\r");
+    assert.match(screen(), /long haul · running[\s\S]*still-here/u);
+    panel.handleInput?.("k");
+    panel.handleInput?.("k");
+    await waitForCondition(() => !isPidAlive(pid));
+    assert.match(screen(), new RegExp(`Stopped task ${id}`, "u"));
+    panel.handleInput?.("\u001B");
+    panel.handleInput?.("\u001B");
+    await closed;
+    assert.equal(after.sentMessages.length, 0, "a task you stopped is not reported");
+    await after.runner.emit({ type: "session_shutdown", reason: "quit" });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

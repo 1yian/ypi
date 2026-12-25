@@ -7,9 +7,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { z } from "zod";
 import { OPTCHAT_COMPACTING_EVENT, parseCompactingEvent } from "./activity.ts";
 import {
   AsyncBashManager,
+  taskReportKey,
   type TaskNotification,
   type TaskSnapshot,
 } from "./async-bash-manager.ts";
@@ -29,9 +31,11 @@ import {
   TASKS_WIDGET_KEY,
   type BackgroundedTaskDetails,
 } from "./async-bash-ui.ts";
+import { NAMED_CHAT_OPENED_EVENT, NamedChatOpenedSchema } from "./config.ts";
 import { describeCommand, fit, shortDuration } from "./visuals.ts";
 
 const WIDGET_OUTPUT_RENDER_THROTTLE_MS = 100;
+const DELIVERY_POLL_MS = 100;
 
 export const TASK_NOTIFICATION_CUSTOM_TYPE = "ypi-task-notification";
 export const TASK_REMINDER_CUSTOM_TYPE = "ypi-task-reminder";
@@ -97,9 +101,16 @@ const taskParamsSchema = tObject({
   remind_after: tOptional(taskRemindAfterSchema),
 });
 
+const ReportedSchema = z.object({
+  kind: z.literal("completion"),
+  taskId: z.string(),
+  startedAt: z.number(),
+});
+
 interface NotificationMessageDetails {
   readonly kind: TaskNotification["kind"];
   readonly taskId: string;
+  readonly startedAt: number;
   readonly title: string;
   readonly runtimeMs: number;
   readonly status: TaskSnapshot["status"];
@@ -126,6 +137,18 @@ function buildShellEnv(ctx: ExtensionContext): NodeJS.ProcessEnv {
     env["PI_MODEL"] = ctx.model.id;
   }
   return env;
+}
+
+function reportedTasks(ctx: ExtensionContext): ReadonlySet<string> {
+  const keys = new Set<string>();
+  for (const entry of ctx.sessionManager.getEntries()) {
+    if (entry.type !== "custom_message" || entry.customType !== TASK_NOTIFICATION_CUSTOM_TYPE) {
+      continue;
+    }
+    const report = ReportedSchema.safeParse(entry.details).data;
+    if (report !== undefined) keys.add(taskReportKey(report.taskId, report.startedAt));
+  }
+  return keys;
 }
 
 function formatTaskLine(task: TaskSnapshot, now: number): string {
@@ -167,13 +190,19 @@ function isNotificationDetails(value: unknown): value is NotificationMessageDeta
   );
 }
 
+function failureLabel(details: NotificationMessageDetails): string | undefined {
+  if (details.status === "lost") return "lost";
+  if (details.status !== "failed" || details.exitCode === undefined) return undefined;
+  return `exit ${details.exitCode}`;
+}
+
 const renderNotification: MessageRenderer<NotificationMessageDetails> = (
   message,
   options,
   theme,
 ) => {
   const details = isNotificationDetails(message.details) ? message.details : undefined;
-  const failed = details?.status === "failed";
+  const failed = details?.status === "failed" || details?.status === "lost";
   const glyph =
     details?.kind === "reminder"
       ? theme.fg("accent", "●")
@@ -185,8 +214,8 @@ const renderNotification: MessageRenderer<NotificationMessageDetails> = (
     details?.runtimeMs === undefined
       ? ""
       : theme.fg("dim", `  ${shortDuration(details.runtimeMs)}`);
-  const exit =
-    failed && details.exitCode !== undefined ? theme.fg("error", `  exit ${details.exitCode}`) : "";
+  const failure = details === undefined ? undefined : failureLabel(details);
+  const exit = failure === undefined ? "" : theme.fg("error", `  ${failure}`);
   const line = ` ${glyph} ${theme.fg(failed ? "text" : "muted", title)}${runtime}${exit}`;
   const output = typeof message.content === "string" ? message.content : "";
   return {
@@ -208,7 +237,10 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
   let lastWidgetOutputRenderAt = 0;
   let requestWidgetRender: (() => void) | undefined;
   const outputListeners = new Set<(taskId: string) => void>();
-  const deferredNotifications: TaskNotification[] = [];
+  const waitingNotifications: TaskNotification[] = [];
+  let deliveryTimer: ReturnType<typeof setInterval> | undefined;
+
+  const uiSync: { run?: () => void; openPanel?: (ctx: ExtensionContext) => Promise<void> } = {};
 
   const isCompacting = (): boolean => piCompacting || optchatCompacting;
 
@@ -239,14 +271,13 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
     }
   };
 
-  const uiSync: { run?: () => void; openPanel?: (ctx: ExtensionContext) => Promise<void> } = {};
-
   const deliverNotification = (notification: TaskNotification): void => {
     const customType =
       notification.kind === "reminder" ? TASK_REMINDER_CUSTOM_TYPE : TASK_NOTIFICATION_CUSTOM_TYPE;
     const details: NotificationMessageDetails = {
       kind: notification.kind,
       taskId: notification.task.id,
+      startedAt: notification.task.startedAt,
       title: taskName(notification.task),
       runtimeMs: (notification.task.endedAt ?? Date.now()) - notification.task.startedAt,
       status: notification.task.status,
@@ -265,28 +296,39 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
     );
   };
 
-  const enqueueOrDeliver = (notification: TaskNotification): void => {
-    if (!isCompacting()) {
-      deliverNotification(notification);
-      return;
+  const stopDelivering = (): void => {
+    clearInterval(deliveryTimer);
+    deliveryTimer = undefined;
+  };
+
+  const deliverWaiting = (): void => {
+    if (isCompacting()) return;
+    const waiting = waitingNotifications.length;
+    if (activeCtx?.hasUI !== true) {
+      for (const notification of waitingNotifications.splice(0)) deliverNotification(notification);
+    } else if (activeCtx.isIdle()) {
+      const next = waitingNotifications.shift();
+      if (next !== undefined) deliverNotification(next);
     }
+    if (waitingNotifications.length === 0) stopDelivering();
+    if (waitingNotifications.length !== waiting) uiSync.run?.();
+  };
+
+  const enqueueNotification = (notification: TaskNotification): void => {
     if (notification.kind === "completion") {
-      for (let i = deferredNotifications.length - 1; i >= 0; i -= 1) {
-        const queued = deferredNotifications[i];
-        if (queued?.kind === "reminder" && queued.task.id === notification.task.id) {
-          deferredNotifications.splice(i, 1);
+      for (let i = waitingNotifications.length - 1; i >= 0; i -= 1) {
+        const waiting = waitingNotifications[i];
+        if (waiting?.kind === "reminder" && waiting.task.id === notification.task.id) {
+          waitingNotifications.splice(i, 1);
         }
       }
     }
-    deferredNotifications.push(notification);
-  };
-
-  const flushDeferredNotifications = (): void => {
-    if (isCompacting() || deferredNotifications.length === 0) return;
-    const queued = deferredNotifications.splice(0);
-    for (const notification of queued) {
-      deliverNotification(notification);
-    }
+    waitingNotifications.push(notification);
+    uiSync.run?.();
+    if (activeCtx?.hasUI !== true) deliverWaiting();
+    if (waitingNotifications.length === 0) return;
+    deliveryTimer ??= setInterval(deliverWaiting, DELIVERY_POLL_MS);
+    deliveryTimer.unref();
   };
 
   const outputDir = process.env["YPI_ASYNC_BASH_DIR"]?.trim();
@@ -296,7 +338,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
     ...(outputDir !== undefined && outputDir.length > 0 ? { outputDir } : {}),
     ...(defaultTimeout !== undefined ? { defaultForegroundTimeoutSeconds: defaultTimeout } : {}),
     ...(defaultRemind !== undefined ? { defaultRemindAfterSeconds: defaultRemind } : {}),
-    onNotification: enqueueOrDeliver,
+    onNotification: enqueueNotification,
     onTasksChanged: () => {
       uiSync.run?.();
     },
@@ -307,6 +349,10 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
       scheduleWidgetOutputRender();
     },
   });
+
+  const recordReports = (ctx: ExtensionContext): void => {
+    if (manager.hasUnreported()) manager.acknowledge(reportedTasks(ctx));
+  };
 
   const syncWidget = (): void => {
     if (activeCtx?.hasUI !== true) return;
@@ -373,7 +419,8 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
       pi.events.emit(TASKS_BAR_SELECT_EVENT, { selected: false });
     }
     pi.events.emit(TASKS_STATE_EVENT, {
-      runningBackground,
+      runningBackground:
+        runningBackground + waitingNotifications.filter((n) => n.kind === "completion").length,
       shownInBar,
       runningForeground,
       total: tasks.length,
@@ -603,6 +650,16 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
     syncTasksUi();
   });
 
+  pi.events.on(NAMED_CHAT_OPENED_EVENT, (data: unknown) => {
+    const opened = NamedChatOpenedSchema.safeParse(data).data;
+    if (opened === undefined || activeCtx === undefined) return;
+    manager.openChat(opened.dir, opened.hasUI ? reportedTasks(activeCtx) : undefined);
+  });
+
+  pi.on("agent_settled", (_event, ctx) => {
+    recordReports(ctx);
+  });
+
   pi.events.on(TASKS_BAR_SELECT_EVENT, (data: unknown) => {
     const parsed = parseTasksBarSelectEvent(data);
     if (parsed === undefined) return;
@@ -639,25 +696,25 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
 
   pi.on("session_compact", () => {
     piCompacting = false;
-    flushDeferredNotifications();
+    deliverWaiting();
   });
 
   pi.on("session_compact_failed", () => {
     piCompacting = false;
-    flushDeferredNotifications();
+    deliverWaiting();
   });
 
   pi.events.on(OPTCHAT_COMPACTING_EVENT, (data: unknown) => {
     const parsed = parseCompactingEvent(data);
     if (parsed === undefined) return;
     optchatCompacting = parsed.active;
-    if (!parsed.active) {
-      flushDeferredNotifications();
-    }
+    deliverWaiting();
   });
 
-  pi.on("session_shutdown", () => {
-    deferredNotifications.length = 0;
+  pi.on("session_shutdown", (_event, ctx) => {
+    recordReports(ctx);
+    stopDelivering();
+    waitingNotifications.length = 0;
     outputListeners.clear();
     clearWidgetOutputRenderTimer();
     panelOpen = false;

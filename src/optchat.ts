@@ -13,6 +13,7 @@ import {
   ChatNameSchema,
   chatPath,
   loadOptChatConfig,
+  NAMED_CHAT_OPENED_EVENT,
   unnamedChatName,
   type ResolvedDreamConfig,
   type ResolvedOptChatConfig,
@@ -188,6 +189,7 @@ export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
 
   let openChat: string | undefined;
   let unsavedChatDir: string | undefined;
+  let namedChatDir: string | undefined;
   let optchatActive = false;
   const dreamScheduler = createDreamScheduler(config.memoryHome, config.dream);
   const inbox = createInbox(pi, config.memoryHome);
@@ -219,6 +221,7 @@ export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
     if (copied && bound !== undefined) copyMemory(chatPath(config.memoryHome, bound.name), dir);
     ensureChatDir(chatsRaw, chatsUrl, dir, name);
     openChat = name;
+    namedChatDir = name === own ? undefined : dir;
     const unsaved = ctx.sessionManager.getSessionFile() === undefined;
     unsavedChatDir = unsaved && name === own ? dir : undefined;
     if (bound?.session !== session) pi.appendEntry(CHAT_BINDING, { name, session });
@@ -254,6 +257,9 @@ export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
       dreamScheduler.start(mainDir);
       if (ctx.hasUI) inbox.start();
     }
+    if (optchatActive && namedChatDir !== undefined) {
+      pi.events.emit(NAMED_CHAT_OPENED_EVENT, { dir: namedChatDir, hasUI: ctx.hasUI });
+    }
   });
 
   pi.on("before_agent_start", (event) => {
@@ -267,6 +273,7 @@ export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
     inbox.stop();
     optchatActive = false;
     openChat = undefined;
+    namedChatDir = undefined;
     if (unsavedChatDir === undefined) return;
     try {
       rmSync(unsavedChatDir, { recursive: true, force: true });

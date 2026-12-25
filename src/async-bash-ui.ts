@@ -294,7 +294,7 @@ export function createTasksStatusWidget(
 function statusGlyph(task: TaskSnapshot, theme: Theme): string {
   if (task.status === "running") return theme.fg("accent", "●");
   if (task.status === "completed") return theme.fg("success", "✓");
-  if (task.status === "failed") return theme.fg("error", "✗");
+  if (task.status === "failed" || task.status === "lost") return theme.fg("error", "✗");
   return theme.fg("muted", "■");
 }
 

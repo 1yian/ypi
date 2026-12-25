@@ -89,6 +89,9 @@ export interface ResolvedOptChatConfig {
 }
 
 export const CHAT_BINDING = "optchat.profile";
+export const NAMED_CHAT_OPENED_EVENT = "ypi:named-chat-opened";
+
+export const NamedChatOpenedSchema = z.object({ dir: z.string(), hasUI: z.boolean() });
 
 export function chatPath(memoryHome: string, name: string): string {
   return resolve(memoryHome, "profiles", name);
