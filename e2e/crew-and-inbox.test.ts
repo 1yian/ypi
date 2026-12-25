@@ -170,7 +170,7 @@ void test("ypi notify reaches an open chat at once, and waits for a closed one",
 
     isStreaming = true;
     const next = once(arrivals, "arrived");
-    assert.equal(run(["notify"], env, "Second note.\n").status, 0);
+    assert.equal(run(["notify", "--from-user", "Discord"], env, "Second note.\n").status, 0);
     await next;
     assert.equal(received.length, 2);
     assert.equal(readdirSync(waiting).length, 2, "a queued note is kept until the chat has it");
@@ -178,7 +178,11 @@ void test("ypi notify reaches an open chat at once, and waits for a closed one",
     isStreaming = false;
     emit("agent_settled", {});
     assert.equal(received.length, 3, "a note dropped from the queue is sent again");
-    assert.match(received[2] ?? "", /Second note\./u);
+    assert.match(
+      received[2] ?? "",
+      /Message from the user, sent through Discord\. They only see a reply sent back through Discord:.*Second note\./u,
+    );
+    assert.doesNotMatch(received[2] ?? "", /not from the user/u);
     inbox.stop();
 
     assert.deepEqual(readdirSync(waiting), ["stray.md"], "delivered notes are gone");

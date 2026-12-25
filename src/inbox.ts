@@ -26,7 +26,9 @@ const NOTIFY_HELP = [
   "Usage:",
   '  ypi notify [--from <name>] "message"',
   "  some-command | ypi notify [--from <name>]",
+  '  ypi notify --from-user <channel> "message"',
   "",
+  "--from-user says the words are the user's own, sent through <channel>, where the reply belongs.",
   "If the main chat is closed, the message waits and arrives when it next opens.",
 ].join("\n");
 
@@ -39,24 +41,22 @@ export function runNotifyCli(argv: readonly string[], env: NodeJS.ProcessEnv = p
     process.stdout.write(`${NOTIFY_HELP}\n`);
     return 0;
   }
-  const named = argv[0] === "--from";
-  const from = named ? (argv[1] ?? "") : "background job";
+  const fromUser = argv[0] === "--from-user";
+  const named = fromUser || argv[0] === "--from";
+  const from = (named ? (argv[1] ?? "") : "background job").trim();
   const words = named ? argv.slice(2) : argv;
   const text = (words.length > 0 ? words.join(" ") : readFileSync(0, "utf8")).trim();
-  if (text.length === 0 || from.trim().length === 0) {
+  if (text.length === 0 || from.length === 0) {
     process.stderr.write(`${NOTIFY_HELP}\n`);
     return 2;
   }
   const dir = inboxDir(resolveMemoryHome(env));
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const path = resolve(dir, `${Date.now()}-${randomUUID().slice(0, 8)}${NOTE_SUFFIX}`);
-  writeFileSync(
-    `${path}.tmp`,
-    `Automated message from ${from.trim()}, not from the user:\n\n${text}\n`,
-    {
-      mode: 0o600,
-    },
-  );
+  const heading = fromUser
+    ? `Message from the user, sent through ${from}. They only see a reply sent back through ${from}`
+    : `Automated message from ${from}, not from the user`;
+  writeFileSync(`${path}.tmp`, `${heading}:\n\n${text}\n`, { mode: 0o600 });
   renameSync(`${path}.tmp`, path);
   process.stdout.write("Message left for the main chat.\n");
   return 0;
