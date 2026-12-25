@@ -84,6 +84,8 @@ function withoutMarks(value: unknown): unknown {
   );
 }
 
+const TAKES_SYSTEM = { supportsMidConvoSystemMessages: true };
+
 const usable = (id: string, compat: object) => ({
   id,
   name: id,
@@ -370,18 +372,22 @@ void test("a closed chat can be forked with another model, thinking level, and a
 
 void test("the nightly dream runs as a fork of main and lands its notes", async (t) => {
   let step = 0;
-  const lab = await setUp(t, (request) => {
-    if (!isFork(request)) return "noted";
-    const notes = /Memory directory: `([^`]+)`/u.exec(everything(request))?.[1];
-    const calls: Call[] = [
-      { name: "write", args: { path: join(lab.chatDir, "memory", "direct.md"), content: "no" } },
-      { name: "write", args: { path: `${notes}/teapot.md`, content: "violet\n" } },
-      { name: "write", args: { path: `${notes}/old.md`, content: "" } },
-      { name: "bash", args: { command: "cat meeting-notes.txt" } },
-    ];
-    step += 1;
-    return calls[step - 1] ?? "Noted the teapot.";
-  });
+  const lab = await setUp(
+    t,
+    (request) => {
+      if (!isFork(request)) return "noted";
+      const notes = /Memory directory: `([^`]+)`/u.exec(everything(request))?.[1];
+      const calls: Call[] = [
+        { name: "write", args: { path: join(lab.chatDir, "memory", "direct.md"), content: "no" } },
+        { name: "write", args: { path: `${notes}/teapot.md`, content: "violet\n" } },
+        { name: "write", args: { path: `${notes}/old.md`, content: "" } },
+        { name: "bash", args: { command: "cat meeting-notes.txt" } },
+      ];
+      step += 1;
+      return calls[step - 1] ?? "Noted the teapot.";
+    },
+    TAKES_SYSTEM,
+  );
   await lab.say("remember the violet teapot");
   writeFileSync(join(lab.chatDir, "memory", "old.md"), "stale\n");
   writeFileSync(join(lab.dir, "meeting-notes.txt"), "launch moved to friday\n");
@@ -399,14 +405,19 @@ void test("the nightly dream runs as a fork of main and lands its notes", async 
     withoutMarks(first.messages.slice(0, parent.messages.length)),
     withoutMarks(parent.messages),
   );
-  assert.match(lastSaid(first), /scheduled nightly dream[^]*Phase 5/u);
+  assert.match(lastSaid(first), /Run the scheduled nightly dream now\./u);
+  const rules = first.messages.filter((message) => said(message).includes("Phase 5"));
+  assert.deepEqual(
+    rules.map((message) => message.role),
+    ["system"],
+  );
   assert.equal(first.model, "usual");
   assert.match(JSON.stringify(first.messages.at(-1)), /"effort":"low"/u);
   const last = lab.requests.at(-1);
   assert.ok(last !== undefined);
   assert.match(toolResults(last), /may only write inside/u);
   assert.match(toolResults(last), /launch moved to friday/u);
-  assert.match(lastSaid(first), /Do not change, send, post, buy or delete anything/u);
+  assert.match(said(rules[0]), /Do not change, send, post, buy or delete anything/u);
   assert.deepEqual(readdirSync(join(lab.chatDir, "memory")), ["teapot.md"]);
   assert.equal(readFileSync(join(lab.chatDir, "memory", "teapot.md"), "utf8"), "violet\n");
 });
@@ -459,7 +470,7 @@ void test("a fork can use the web tools its chat turned on mid-conversation", as
       }
       return answered ? "online" : "noted";
     },
-    { supportsMidConvoSystemMessages: true, supportsMidConvoToolChanges: true },
+    { ...TAKES_SYSTEM, supportsMidConvoToolChanges: true },
   );
   await lab.say("go online");
 
@@ -469,4 +480,55 @@ void test("a fork can use the web tools its chat turned on mid-conversation", as
   const results = toolResults(lab.requests.at(-1) ?? assert.fail());
   assert.doesNotMatch(results, /Tool get_search_content not found/u);
   assert.match(results, /No stored results|not found for|Not found/u);
+});
+
+void test("a fork's standing rules follow the conversation as a system message where the model takes one", async (t) => {
+  for (const [compat, role] of [
+    [TAKES_SYSTEM, "system"],
+    [{}, "user"],
+  ] as const) {
+    const lab = await setUp(
+      t,
+      (request) => {
+        if (!isFork(request)) return "noted";
+        const answered = /tool_result/u.test(JSON.stringify(conversation(request).at(-1)));
+        return answered ? "looked" : { name: "zoom", args: { id: 0 } };
+      },
+      compat,
+    );
+    await lab.say("ship on friday");
+    writeFileSync(join(lab.dir, "rules.md"), "Look, never touch: amber heron.\n");
+
+    const forked = await lab.ypi(
+      "spawn",
+      "--fork-from",
+      "main",
+      "--system",
+      "rules.md",
+      "Look around.",
+    );
+
+    assert.equal(forked.code, 0, forked.stderr);
+    const [first, second] = lab.requests.filter((request) => isFork(request));
+    assert.ok(first !== undefined && second !== undefined);
+    const [parent] = lab.requests;
+    assert.ok(parent !== undefined);
+    assert.deepEqual(first.system, parent.system);
+    assert.deepEqual(first.tools, parent.tools);
+    assert.deepEqual(
+      withoutMarks(first.messages.slice(0, parent.messages.length)),
+      withoutMarks(parent.messages),
+    );
+    const at = (request: ModelRequest, text: string) =>
+      request.messages.findIndex((message) => said(message).includes(text));
+    for (const request of [first, second]) {
+      const rules = request.messages.filter((message) => said(message).includes("amber heron"));
+      assert.deepEqual(
+        rules.map((message) => message.role),
+        [role],
+      );
+      assert.ok(at(request, "amber heron") > at(request, "Look around."));
+    }
+    assert.equal(at(second, "amber heron"), at(first, "amber heron"));
+  }
 });

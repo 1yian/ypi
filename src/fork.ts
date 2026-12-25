@@ -30,6 +30,7 @@ const ForkSchema = ForkPointSchema.extend({
   chatDir: z.string(),
   allowTools: z.array(z.string()).optional(),
   writeRoot: z.string().optional(),
+  instructions: z.string().optional(),
   maxTurns: z.number().int().positive().optional(),
 });
 
@@ -111,6 +112,21 @@ function declaredTools(messages: readonly AgentMessage[]): string[] {
     for (const tool of message.toolsAdded ?? []) names.add(tool.name);
   }
   return [...names];
+}
+
+const TakesSystemMidway = z.looseObject({ supportsMidConvoSystemMessages: z.literal(true) });
+
+function withInstructions(
+  own: readonly AgentMessage[],
+  instructions: string | undefined,
+  compat: unknown,
+): readonly AgentMessage[] {
+  const task = own.findIndex((message) => message.role === "user");
+  const asked = own[task];
+  if (instructions === undefined || asked?.role !== "user") return own;
+  const role = TakesSystemMidway.safeParse(compat).success ? "system" : "user";
+  const added = { role, content: instructions, timestamp: asked.timestamp } as const;
+  return own.toSpliced(task + 1, 0, added);
 }
 
 function canonicalPath(path: string): string {
@@ -205,9 +221,12 @@ export async function startFork(pi: ExtensionAPI, path: string): Promise<void> {
     pi.setActiveTools([...new Set([...pi.getActiveTools(), ...declaredTools(inherited)])]);
   });
 
-  pi.on("context_with_system", (event) => ({
-    messages: [...inherited, ...event.messages.filter((message) => message.role !== "system")],
-  }));
+  pi.on("context_with_system", (event, ctx) => {
+    const own = event.messages.filter((message) => message.role !== "system");
+    return {
+      messages: [...inherited, ...withInstructions(own, fork.instructions, ctx.model?.compat)],
+    };
+  });
 
   pi.on("before_provider_request", (event, ctx) => {
     const payload = anthropicRequest(ctx.model, event.payload)

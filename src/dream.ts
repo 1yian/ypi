@@ -128,7 +128,9 @@ function dreamConfigWithoutOptChat(): ResolvedDreamConfig {
 
 const DREAM_THINKING = "low";
 
-const DREAM_INSTRUCTIONS = `This message is the scheduled nightly dream, not something the user typed. For it, you are a background memory consolidation agent.
+const DREAM_TASK = "Run the scheduled nightly dream now.";
+
+const DREAM_INSTRUCTIONS = `These instructions are for the scheduled nightly dream; the user did not type them. For it, you are a background memory consolidation agent.
 Follow the 5-phase dream workflow below carefully and concisely.
 Never speculate about files or symbols you have not verified.
 You have every tool the chat has, for looking things up only. Do not change, send, post, buy or delete anything anywhere. In a shared browser open your own tab under your own BU_NAME and leave the others alone. Never put passwords, codes or keys in a note or your answer.
@@ -142,7 +144,8 @@ async function executeDreamFork(input: DreamExecutionInput): Promise<DreamExecut
     {
       chatDir,
       name: "dream",
-      task: `${DREAM_INSTRUCTIONS}\n\n${input.prompt}`,
+      task: DREAM_TASK,
+      instructions: `${DREAM_INSTRUCTIONS}\n\n${input.prompt}`,
       model: provider === undefined || model === undefined ? undefined : `${provider}/${model}`,
       thinking: thinking ?? DREAM_THINKING,
       writeRoot: staging.root,

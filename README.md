@@ -155,7 +155,7 @@ The prompt cache lasts 5 minutes by default, so a fork of an idle chat writes th
 
 ## Dreams
 
-Every night, ypi dreams about the `main` chat: it reviews the messages since the last dream and updates the chat's memory files and `AGENTS.md`. The dream runs as a fork of the chat, with its instructions as the next message. It has every tool the chat has, including bash, and is told to use them only to read; `write` and `edit` reach only its staging copy, which is merged into the live files afterwards. Deleting a memory file means writing it empty.
+Every night, ypi dreams about the `main` chat: it reviews the messages since the last dream and updates the chat's memory files and `AGENTS.md`. The dream runs as a fork of the chat, with its instructions as a system message after the conversation (user text on models that take none mid-conversation). It has every tool the chat has, including bash, and is told to use them only to read; `write` and `edit` reach only its staging copy, which is merged into the live files afterwards. Deleting a memory file means writing it empty.
 
 It uses the chat's model, so it can read the chat's cache, at `low` thinking. `dream.model` with `dream.provider`, and `dream.thinking`, in `optchat.json` override them, and `dream.enabled: false` or `YPI_DREAM=0` turns dreams off. `ypi dream --status` and `--log` show what the last one did and what it cost.
 

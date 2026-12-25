@@ -45,6 +45,8 @@ const SPAWN_HELP = [
   'conversation, so keep the task short, like "Implement this." A fork cannot fork again.',
   "",
   "  --allow-tools <a,b>   With --fork-from, refuse every other tool",
+  "  --system <file>       With --fork-from, add this file as a system message after the",
+  "                        conversation (as user text on models that take none)",
   "  --usage <file>        Write the worker's turns, tokens, and cost to this JSON file",
   "",
   "Inside Herdr the worker runs live in a pane of the crew tab, where you can watch it or",
@@ -285,7 +287,7 @@ function runHeadless(job: Job, timeout?: number) {
 
 export interface ForkRequest extends Pick<
   Fork,
-  "chatDir" | "allowTools" | "writeRoot" | "maxTurns"
+  "chatDir" | "allowTools" | "writeRoot" | "instructions" | "maxTurns"
 > {
   readonly name: string;
   readonly task: string;
@@ -297,12 +299,12 @@ export interface ForkRequest extends Pick<
 
 async function withForkJob<T>(request: ForkRequest, run: (job: Job) => Promise<T> | T): Promise<T> {
   if (process.env[IN_FORK_ENV] !== undefined) throw new Error("A fork cannot fork again.");
-  const { chatDir, allowTools, writeRoot, maxTurns } = request;
+  const { chatDir, allowTools, writeRoot, instructions, maxTurns } = request;
   const point = readForkPoint(chatDir);
   const dir = mkdtempSync(join(tmpdir(), "ypi-fork-"));
   try {
     const file = join(dir, "fork.json");
-    const fork: Fork = { ...point, chatDir, allowTools, writeRoot, maxTurns };
+    const fork: Fork = { ...point, chatDir, allowTools, writeRoot, instructions, maxTurns };
     writeFileSync(file, JSON.stringify(fork), { mode: 0o600 });
     return await run({
       name: request.name,
@@ -337,6 +339,7 @@ function parseSpawnArgs(argv: readonly string[]) {
       thinking: { type: "string" },
       "fork-from": { type: "string" },
       "allow-tools": { type: "string" },
+      system: { type: "string" },
       usage: { type: "string" },
       help: { type: "boolean", short: "h", default: false },
     },
@@ -374,6 +377,7 @@ function spawnWorker(values: SpawnValues, name: string, task: string) {
       model: values.model,
       thinking: values.thinking,
       allowTools: values["allow-tools"]?.split(",").map((tool) => tool.trim()),
+      instructions: values.system === undefined ? undefined : readFileSync(values.system, "utf8"),
     },
     runJob,
   );
@@ -390,7 +394,7 @@ export async function runSpawnCli(argv: readonly string[]): Promise<number> {
   ).trim();
   const forking = values["fork-from"] !== undefined;
   const name = values.name ?? (forking ? "fork" : undefined);
-  const orphaned = !forking && values["allow-tools"] !== undefined;
+  const orphaned = !forking && (values["allow-tools"] !== undefined || values.system !== undefined);
   if (name === undefined || task.length === 0 || orphaned) {
     process.stderr.write(`${SPAWN_HELP}\n`);
     return 2;
