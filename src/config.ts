@@ -238,6 +238,9 @@ export function loadOptChatConfig(
 export function resolveMemoryHome(env: NodeJS.ProcessEnv = process.env): string {
   const explicit = env["OPTCHAT_HOME"]?.trim();
   if (explicit !== undefined && explicit.length > 0) return expandPath(explicit, process.cwd());
-  const configured = loadOptChatConfig(process.cwd(), undefined, env)?.memoryHome;
+  const configured = loadOptChatConfig(process.cwd(), undefined, {
+    ...env,
+    YPI_OPTCHAT: undefined,
+  })?.memoryHome;
   return configured ?? join(resolveAgentDir(env), "ypi", "optchat");
 }

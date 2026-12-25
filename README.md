@@ -123,6 +123,16 @@ Run `/calm` inside Pi to toggle zen focus mode (persisted to `~/.pi/agent/ypi-ca
 - Inside [Herdr](https://herdr.dev), each worker gets a live pane in a `crew` tab, so you can watch it or type to it. The pane closes when the worker finishes. Elsewhere the worker runs without a screen.
 - **`ypi notify --from <name> "message"`** leaves a message for the chat named `main` and wakes it. If that chat is closed, the message arrives when it next opens. Use it from cron, launchd, or any script. When the words are your own, arriving from somewhere else such as a chat app, use `--from-user <channel>` instead: the note then says it is from you and that the reply has to go back through that channel. Your own words reach a busy chat between steps, as if you had typed them, while automated notes wait until it is done.
 
+## Reading a chat from scripts
+
+`ypi recall` reads a chat's memory from any script or worker, including while that chat is open. It never takes the chat's lock or writes to its memory.
+
+- `ypi recall` prints the summarized view. Each line is `id+n|text`: the `n` messages from `id` on.
+- `ypi recall zoom <id> <n>` opens a line into the two lines under it. With `n` of 1 it prints the message whole, and `--offset` and `--limit` page through a long one.
+- `ypi recall date <id>` prints when message `id` was written.
+
+It reads the `main` chat unless `--chat <name>` names another.
+
 ## Development
 
 ```bash

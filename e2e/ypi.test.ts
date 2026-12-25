@@ -1591,9 +1591,11 @@ void test("Pi /tree rewind, /fork isolation, and named-chat earlier history stay
   const prevOptchatHome = process.env["OPTCHAT_HOME"];
   const prevYpiOptchat = process.env["YPI_OPTCHAT"];
   const prevYpiOptchatConfig = process.env["YPI_OPTCHAT_CONFIG"];
+  const prevYpiOptchatProfile = process.env["YPI_OPTCHAT_PROFILE"];
   process.env["PI_CODING_AGENT_DIR"] = agentDir;
   delete process.env["YPI_OPTCHAT"];
   delete process.env["YPI_OPTCHAT_CONFIG"];
+  delete process.env["YPI_OPTCHAT_PROFILE"];
 
   const activeHarnesses = new Set<OptChatHarness>();
   const startHarness = async (
@@ -1819,6 +1821,8 @@ void test("Pi /tree rewind, /fork isolation, and named-chat earlier history stay
     else process.env["YPI_OPTCHAT"] = prevYpiOptchat;
     if (prevYpiOptchatConfig === undefined) delete process.env["YPI_OPTCHAT_CONFIG"];
     else process.env["YPI_OPTCHAT_CONFIG"] = prevYpiOptchatConfig;
+    if (prevYpiOptchatProfile === undefined) delete process.env["YPI_OPTCHAT_PROFILE"];
+    else process.env["YPI_OPTCHAT_PROFILE"] = prevYpiOptchatProfile;
     rmSync(dir, { recursive: true, force: true });
   }
 });

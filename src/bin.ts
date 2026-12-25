@@ -5,6 +5,7 @@ import { runSpawnCli } from "./crew.ts";
 import { runDreamCli } from "./dream.ts";
 import { runNotifyCli } from "./inbox.ts";
 import { buildPiLaunchPlan, formatYpiHelp, type LaunchPlan } from "./launch.ts";
+import { runRecallCli } from "./recall.ts";
 
 const argv = process.argv.slice(2);
 
@@ -15,6 +16,10 @@ if (argv[0] === "dream") {
 
 if (argv[0] === "notify") {
   process.exit(runNotifyCli(argv.slice(1)));
+}
+
+if (argv[0] === "recall") {
+  process.exit(await runRecallCli(argv.slice(1)));
 }
 
 if (argv[0] === "spawn") {

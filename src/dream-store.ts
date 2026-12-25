@@ -994,13 +994,10 @@ function createReadOnlyOptChatMemory(
 
 export function openReadOnlyOptChatMemory(chatDir: string): Promise<ReadOnlyOptChatSnapshot> {
   const memoryDir = resolveActiveMemoryDir(chatDir);
+  const savedView = readOptionalFile(join(memoryDir, "view.json"));
   const entries = loadContiguousEntries(join(memoryDir, "main"));
   const tree = loadSummaryTree(join(memoryDir, "tree"), entries.length);
-  const viewParts = loadSavedViewParts(
-    readOptionalFile(join(memoryDir, "view.json")),
-    entries.length,
-    tree,
-  );
+  const viewParts = loadSavedViewParts(savedView, entries.length, tree);
   const memory = createReadOnlyOptChatMemory(entries, tree, viewParts);
   const messageCount = entries.length;
   const lastMessageId = messageCount - 1;
