@@ -1367,7 +1367,7 @@ void test("Claude Code-style TUI shows below-editor strip, live output panel via
 
 void test("a reopened chat shows its tasks in the strip and /tasks, and can stop them there", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ypi-ab-reopen-"));
-  const opened = { dir: join(dir, "chat"), hasUI: true };
+  const opened = { dir: join(dir, "chat"), hasUI: true, watchDigestTime: { hour: 23, minute: 59 } };
   const pidFile = join(dir, "pid");
   try {
     const before = await createExtensionHarness(dir);

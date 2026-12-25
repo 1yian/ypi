@@ -91,6 +91,17 @@ Each command runs under a small shell of its own that writes the output and the 
 
 A finished task's report waits until the chat is idle, so interrupting a reply does not throw it away.
 
+### Daily watch digest
+
+A background task with reminders off (`remind_after: null`) is a watch: nothing brings it up until it ends. Once a day, at 09:00 local time, a named chat gets one message listing every watch still running, with its id, age, name, and one line of what it waits for (`waits_for` on `bash` or `task remind`, otherwise the start of the command). The message asks the chat to stop watches that are stale or no longer relevant, and to bring you only those that need your decision.
+
+- If the chat is closed at that time, the digest arrives once when it opens later that day.
+- With no watches there is no message.
+- A watch that died without finishing is reported once. If the digest is due when the chat finds out, for example when it reopens after a reboot, it is listed there. Otherwise it is reported right away like any lost task.
+- A watch muted after that day's time waits for the next day.
+
+Set another time with `"watchDigestTime": "18:30"` in `optchat.json`.
+
 ## Memory and `/compact`
 
 Memory is on by default. Every message goes into a zoomable memory, so the model can look up any detail later.
@@ -110,7 +121,8 @@ To change any of this, create `<cwd>/.pi/optchat.json` or `~/.pi/agent/optchat.j
   "compactorProvider": "tier",
   "compactorModel": "compact",
   "thinking": "low",
-  "compactOnCacheExpiry": true
+  "compactOnCacheExpiry": true,
+  "watchDigestTime": "09:00"
 }
 ```
 

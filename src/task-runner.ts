@@ -48,6 +48,7 @@ const RUNNER_SCRIPT = [
 const TaskRecordSchema = z.object({
   id: z.string().regex(/^[0-9a-f]+$/u),
   title: z.string().optional(),
+  waitsFor: z.string().optional(),
   command: z.string(),
   cwd: z.string(),
   pid: z.number().int().min(2),

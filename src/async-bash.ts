@@ -31,17 +31,25 @@ import {
   TASKS_WIDGET_KEY,
   type BackgroundedTaskDetails,
 } from "./async-bash-ui.ts";
-import { NAMED_CHAT_OPENED_EVENT, NamedChatOpenedSchema } from "./config.ts";
+import { NAMED_CHAT_OPENED_EVENT, NamedChatOpenedSchema, type DailyTime } from "./config.ts";
 import { describeCommand, fit, shortDuration } from "./visuals.ts";
+import {
+  composeWatchDigest,
+  dueDigestSlot,
+  isWatch,
+  WATCH_DIGEST_CUSTOM_TYPE,
+  WatchDigestDetailsSchema,
+} from "./watch-digest.ts";
 
 const WIDGET_OUTPUT_RENDER_THROTTLE_MS = 100;
 const DELIVERY_POLL_MS = 100;
+const DIGEST_CLOCK_MS = 10_000;
 
 export const TASK_NOTIFICATION_CUSTOM_TYPE = "ypi-task-notification";
 export const TASK_REMINDER_CUSTOM_TYPE = "ypi-task-reminder";
 
 const BASH_TOOL_DESCRIPTION =
-  "Execute a bash command in the current working directory. Bash commands exceeding their foreground timeout (default 30 seconds, max 600 seconds) or interrupted by new user input continue in the background. Background commands automatically notify you upon completion. You may explicitly request background execution, specify longer foreground timeouts and configure recurring reminders (default 1800 seconds, max 86400 seconds, or null to disable). Use task to inspect, stop or adjust reminders for running commands.";
+  "Execute a bash command in the current working directory. Bash commands exceeding their foreground timeout (default 30 seconds, max 600 seconds) or interrupted by new user input continue in the background. Background commands automatically notify you upon completion. You may explicitly request background execution, specify longer foreground timeouts and configure recurring reminders (default 1800 seconds, max 86400 seconds, or null to disable). Use task to inspect, stop or adjust reminders for running commands. In a named chat, running tasks with reminders off are listed back to you once a day.";
 
 const TASK_TOOL_DESCRIPTION =
   "Inspect, stop, or adjust reminders for background bash tasks. Use read on a task's output_file to inspect full output.";
@@ -73,6 +81,13 @@ const remindAfterNumberSchema = tNumber({
     "Recurring reminder interval in seconds while running in the background (default: 1800, maximum: 86400)",
 });
 
+const waitsForSchema = tOptional(
+  tString({
+    description:
+      "What the command is waiting for, in one short line, such as 'CI on PR 12 to pass'. Set it when remind_after is null: the daily watch digest shows it.",
+  }),
+);
+
 const remindAfterUnionSchema = tUnion([remindAfterNumberSchema, tNull()], {
   description:
     "Recurring reminder interval in seconds while running in the background (default: 1800, maximum: 86400), or null to disable reminders",
@@ -98,6 +113,7 @@ const bashParamsSchema = tObject({
     }),
   ),
   remind_after: tOptional(remindAfterUnionSchema),
+  waits_for: waitsForSchema,
 });
 
 const taskActionSchema = tUnion([tLiteral("list"), tLiteral("stop"), tLiteral("remind")], {
@@ -112,6 +128,7 @@ const taskParamsSchema = tObject({
   action: taskActionSchema,
   id: tOptional(tString({ description: "Task ID (required for stop and remind)" })),
   remind_after: tOptional(taskRemindAfterSchema),
+  waits_for: waitsForSchema,
 });
 
 const ReportedSchema = z.object({
@@ -130,6 +147,16 @@ interface NotificationMessageDetails {
   readonly command: string;
   readonly exitCode: number | undefined;
   readonly outputFile: string;
+}
+
+interface DigestSchedule {
+  readonly time: DailyTime;
+  sentDay: string | undefined;
+  readonly listTasks: () => readonly TaskSnapshot[];
+}
+
+function isDeadWatch({ kind, task }: TaskNotification): boolean {
+  return kind === "completion" && task.status === "lost" && isWatch(task);
 }
 
 function buildShellEnv(ctx: ExtensionContext): NodeJS.ProcessEnv {
@@ -152,16 +179,29 @@ function buildShellEnv(ctx: ExtensionContext): NodeJS.ProcessEnv {
   return env;
 }
 
-function reportedTasks(ctx: ExtensionContext): ReadonlySet<string> {
-  const keys = new Set<string>();
+interface ChatReports {
+  readonly reported: ReadonlySet<string>;
+  readonly digestDay: string | undefined;
+}
+
+function readChatReports(ctx: ExtensionContext): ChatReports {
+  const reported = new Set<string>();
+  let digestDay: string | undefined;
   for (const entry of ctx.sessionManager.getEntries()) {
-    if (entry.type !== "custom_message" || entry.customType !== TASK_NOTIFICATION_CUSTOM_TYPE) {
-      continue;
+    if (entry.type !== "custom_message") continue;
+    if (entry.customType === TASK_NOTIFICATION_CUSTOM_TYPE) {
+      const report = ReportedSchema.safeParse(entry.details).data;
+      if (report !== undefined) reported.add(taskReportKey(report.taskId, report.startedAt));
+    } else if (entry.customType === WATCH_DIGEST_CUSTOM_TYPE) {
+      const digest = WatchDigestDetailsSchema.safeParse(entry.details).data;
+      if (digest === undefined) continue;
+      digestDay = digest.day;
+      for (const { taskId, startedAt } of digest.lost) {
+        reported.add(taskReportKey(taskId, startedAt));
+      }
     }
-    const report = ReportedSchema.safeParse(entry.details).data;
-    if (report !== undefined) keys.add(taskReportKey(report.taskId, report.startedAt));
   }
-  return keys;
+  return { reported, digestDay };
 }
 
 function formatTaskLine(task: TaskSnapshot, now: number): string {
@@ -239,6 +279,23 @@ const renderNotification: MessageRenderer<NotificationMessageDetails> = (
     ],
   };
 };
+const renderDigest: MessageRenderer = (message, options, theme) => {
+  const details = WatchDigestDetailsSchema.safeParse(message.details).data;
+  const counts = [
+    ...(details !== undefined && details.running > 0 ? [`${details.running} running`] : []),
+    ...(details !== undefined && details.lost.length > 0 ? [`${details.lost.length} died`] : []),
+  ].join(", ");
+  const line = ` ${theme.fg("accent", "●")} ${theme.fg("muted", "Watch digest")}  ${theme.fg("dim", counts)}`;
+  const body = typeof message.content === "string" ? message.content : "";
+  return {
+    invalidate: () => undefined,
+    render: (width) => [
+      fit(line, width),
+      ...(options.expanded ? new Text(theme.fg("toolOutput", body), 1, 0).render(width) : []),
+    ],
+  };
+};
+
 export default function ypiAsyncBash(pi: ExtensionAPI): void {
   let activeCtx: ExtensionContext | undefined;
   let piCompacting = false;
@@ -252,6 +309,8 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
   const outputListeners = new Set<(taskId: string) => void>();
   const waitingNotifications: TaskNotification[] = [];
   let deliveryTimer: ReturnType<typeof setInterval> | undefined;
+  let digest: DigestSchedule | undefined;
+  let digestClock: ReturnType<typeof setInterval> | undefined;
 
   const uiSync: { run?: () => void; openPanel?: (ctx: ExtensionContext) => Promise<void> } = {};
 
@@ -314,17 +373,62 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
     deliveryTimer = undefined;
   };
 
+  const dueDigest = () =>
+    digest === undefined ? undefined : dueDigestSlot(new Date(), digest.time, digest.sentDay);
+
+  const deliverDigest = (): boolean => {
+    const slot = dueDigest();
+    if (digest === undefined || slot === undefined) return false;
+    digest.sentDay = slot.day;
+    const running = digest.listTasks().filter((task) => task.status === "running");
+    const dead = waitingNotifications.filter((n) => isDeadWatch(n)).map((n) => n.task);
+    const message = composeWatchDigest([...running, ...dead], slot, Date.now());
+    if (message === undefined) return false;
+    for (let i = waitingNotifications.length - 1; i >= 0; i -= 1) {
+      const waiting = waitingNotifications[i];
+      if (waiting !== undefined && isDeadWatch(waiting)) waitingNotifications.splice(i, 1);
+    }
+    pi.sendMessage(
+      { customType: WATCH_DIGEST_CUSTOM_TYPE, display: true, ...message },
+      { triggerTurn: true, deliverAs: "followUp" },
+    );
+    return true;
+  };
+
   const deliverWaiting = (): void => {
     if (isCompacting()) return;
     const waiting = waitingNotifications.length;
     if (activeCtx?.hasUI !== true) {
       for (const notification of waitingNotifications.splice(0)) deliverNotification(notification);
-    } else if (activeCtx.isIdle()) {
+    } else if (activeCtx.isIdle() && !deliverDigest()) {
       const next = waitingNotifications.shift();
       if (next !== undefined) deliverNotification(next);
     }
-    if (waitingNotifications.length === 0) stopDelivering();
+    if (waitingNotifications.length === 0 && dueDigest() === undefined) stopDelivering();
     if (waitingNotifications.length !== waiting) uiSync.run?.();
+  };
+
+  const startDelivering = (): void => {
+    deliveryTimer ??= setInterval(deliverWaiting, DELIVERY_POLL_MS);
+    deliveryTimer.unref();
+  };
+
+  const deliverDigestWhenDue = (): void => {
+    if (dueDigest() !== undefined) startDelivering();
+  };
+
+  const watchTheClock = (schedule: DigestSchedule): void => {
+    digest = schedule;
+    clearInterval(digestClock);
+    digestClock = setInterval(deliverDigestWhenDue, DIGEST_CLOCK_MS);
+    digestClock.unref();
+    deliverDigestWhenDue();
+  };
+
+  const stopTheClock = (): void => {
+    clearInterval(digestClock);
+    digestClock = undefined;
+    digest = undefined;
   };
 
   const enqueueNotification = (notification: TaskNotification): void => {
@@ -339,9 +443,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
     waitingNotifications.push(notification);
     uiSync.run?.();
     if (activeCtx?.hasUI !== true) deliverWaiting();
-    if (waitingNotifications.length === 0) return;
-    deliveryTimer ??= setInterval(deliverWaiting, DELIVERY_POLL_MS);
-    deliveryTimer.unref();
+    if (waitingNotifications.length > 0) startDelivering();
   };
 
   const outputDir = process.env["YPI_ASYNC_BASH_DIR"]?.trim();
@@ -364,7 +466,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
   });
 
   const recordReports = (ctx: ExtensionContext): void => {
-    if (manager.hasUnreported()) manager.acknowledge(reportedTasks(ctx));
+    if (manager.hasUnreported()) manager.acknowledge(readChatReports(ctx).reported);
   };
 
   const syncWidget = (): void => {
@@ -485,6 +587,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
 
   pi.registerMessageRenderer(TASK_NOTIFICATION_CUSTOM_TYPE, renderNotification);
   pi.registerMessageRenderer(TASK_REMINDER_CUSTOM_TYPE, renderNotification);
+  pi.registerMessageRenderer(WATCH_DIGEST_CUSTOM_TYPE, renderDigest);
 
   type AsyncBashToolDetails = BashToolDetails & {
     readonly backgroundedTask?: BackgroundedTaskDetails;
@@ -538,6 +641,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
         cwd: ctx.cwd,
         env,
         ...(params.title !== undefined ? { title: params.title } : {}),
+        ...(params.waits_for !== undefined ? { waitsFor: params.waits_for } : {}),
         ...(settings.shellPath !== undefined ? { shellPath: settings.shellPath } : {}),
         ...(params.timeout !== undefined ? { timeout: params.timeout } : {}),
         ...(params.run_in_background !== undefined
@@ -644,7 +748,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
       if (params.remind_after === undefined) {
         throw new Error('task action "remind" requires remind_after (seconds or null)');
       }
-      const updated = manager.updateReminder(id, params.remind_after);
+      const updated = manager.updateReminder(id, params.remind_after, params.waits_for);
       const summary =
         updated.remindAfterSeconds === null
           ? `Disabled reminders for task ${updated.id}.`
@@ -677,7 +781,14 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
   pi.events.on(NAMED_CHAT_OPENED_EVENT, (data: unknown) => {
     const opened = NamedChatOpenedSchema.safeParse(data).data;
     if (opened === undefined || activeCtx === undefined) return;
-    manager.openChat(opened.dir, opened.hasUI ? reportedTasks(activeCtx) : undefined);
+    const reports = opened.hasUI ? readChatReports(activeCtx) : undefined;
+    manager.openChat(opened.dir, reports?.reported);
+    if (reports === undefined) return;
+    watchTheClock({
+      time: opened.watchDigestTime,
+      sentDay: reports.digestDay,
+      listTasks: () => manager.listTasks(),
+    });
   });
 
   pi.on("agent_settled", (_event, ctx) => {
@@ -737,6 +848,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
 
   pi.on("session_shutdown", (_event, ctx) => {
     recordReports(ctx);
+    stopTheClock();
     stopDelivering();
     waitingNotifications.length = 0;
     outputListeners.clear();

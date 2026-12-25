@@ -8,6 +8,7 @@ const DEFAULT_COMPACTOR_PROVIDER = "tier";
 const DEFAULT_COMPACTOR_MODEL = "compact";
 const DEFAULT_DREAM_HOUR = 3;
 const DEFAULT_DREAM_MINUTE = 0;
+const DEFAULT_WATCH_DIGEST_TIME = "09:00";
 export const DEFAULT_DREAM_MAX_TURNS = 100;
 export const DEFAULT_DREAM_TIMEOUT_MS = 1_800_000;
 
@@ -25,6 +26,16 @@ const DreamConfigSchema = z.object({
   timeoutMs: z.number().int().min(10_000).max(3_600_000).default(DEFAULT_DREAM_TIMEOUT_MS),
 });
 
+const DailyTimeSchema = z
+  .string()
+  .regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/u, 'Expected a local time such as "09:00"')
+  .transform((time) => ({ hour: Number(time.slice(0, 2)), minute: Number(time.slice(3)) }));
+
+export interface DailyTime {
+  readonly hour: number;
+  readonly minute: number;
+}
+
 const OptChatConfigSchema = z.object({
   enabled: z.boolean().default(true),
   memoryHome: z.string().min(1).optional(),
@@ -38,6 +49,7 @@ const OptChatConfigSchema = z.object({
   viewBudget: z.number().int().positive().optional(),
   transientCustomTypes: z.array(z.string().min(1)).default([]),
   dream: DreamConfigSchema.optional(),
+  watchDigestTime: DailyTimeSchema.prefault(DEFAULT_WATCH_DIGEST_TIME),
 });
 
 const FORMER_KEYS = {
@@ -86,12 +98,17 @@ export interface ResolvedOptChatConfig {
   readonly viewBudget: number | undefined;
   readonly transientCustomTypes: readonly string[];
   readonly dream: ResolvedDreamConfig;
+  readonly watchDigestTime: DailyTime;
 }
 
 export const CHAT_BINDING = "optchat.profile";
 export const NAMED_CHAT_OPENED_EVENT = "ypi:named-chat-opened";
 
-export const NamedChatOpenedSchema = z.object({ dir: z.string(), hasUI: z.boolean() });
+export const NamedChatOpenedSchema = z.object({
+  dir: z.string(),
+  hasUI: z.boolean(),
+  watchDigestTime: z.object({ hour: z.number(), minute: z.number() }),
+});
 
 export function chatPath(memoryHome: string, name: string): string {
   return resolve(memoryHome, "profiles", name);
@@ -211,6 +228,7 @@ export function loadOptChatConfig(
       viewBudget: undefined,
       transientCustomTypes: [],
       dream: resolveDreamConfig(undefined, env),
+      watchDigestTime: DailyTimeSchema.parse(DEFAULT_WATCH_DIGEST_TIME),
     };
   }
 
@@ -235,6 +253,7 @@ export function loadOptChatConfig(
     viewBudget: parsed.viewBudget,
     transientCustomTypes: parsed.transientCustomTypes,
     dream: resolveDreamConfig(parsed.dream, env),
+    watchDigestTime: parsed.watchDigestTime,
   };
 }
 

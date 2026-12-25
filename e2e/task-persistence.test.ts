@@ -47,6 +47,7 @@ const DetailsSchema = z.object({
   exitCode: z.number().optional(),
   outputFile: z.string(),
 });
+const DigestDetailsSchema = z.object({ day: z.string() });
 const EntrySchema = z.object({
   type: z.string(),
   customType: z.string().optional(),
@@ -234,15 +235,19 @@ async function setUp() {
     join(agentDir, "settings.json"),
     JSON.stringify({ defaultProvider: "lab", defaultModel: "usual" }),
   );
-  writeFileSync(
-    join(agentDir, "optchat.json"),
-    JSON.stringify({
-      memoryHome,
-      compactorProvider: "lab",
-      compactorModel: "summary",
-      dream: { enabled: false },
-    }),
-  );
+  const configure = (watchDigestTime?: string): void => {
+    writeFileSync(
+      join(agentDir, "optchat.json"),
+      JSON.stringify({
+        memoryHome,
+        compactorProvider: "lab",
+        compactorModel: "summary",
+        dream: { enabled: false },
+        ...(watchDigestTime === undefined ? {} : { watchDigestTime }),
+      }),
+    );
+  };
+  configure();
   const env: NodeJS.ProcessEnv = {
     PATH: process.env["PATH"],
     HOME: dir,
@@ -267,6 +272,7 @@ async function setUp() {
     work,
     memoryHome,
     env,
+    configure,
     toolResults: upstream.toolResults,
     held: upstream.held,
     pid,
@@ -603,6 +609,237 @@ void test("interrupting the agent never throws away a finished task's report", a
       assert.equal(reports(sessionFile).length, 1);
       await window.close();
     }
+  } finally {
+    await lab.cleanUp();
+  }
+});
+
+const DIGEST_NOT_YET = "23:59";
+const DIGEST_PASSED = "00:00";
+const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
+
+function digests(file: string) {
+  return readFileSync(file, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => EntrySchema.parse(JSON.parse(line)))
+    .filter((entry) => entry.type === "custom_message" && entry.customType === "ypi-watch-digest")
+    .map((entry) =>
+      Object.assign(DigestDetailsSchema.parse(entry.details), { text: String(entry.content) }),
+    );
+}
+
+async function digestNumber(file: string, count: number, timeoutMs?: number): Promise<string> {
+  await until(`digest ${count}`, () => digests(file).length >= count, timeoutMs);
+  await delay(500);
+  assert.equal(digests(file).length, count, "one digest at a time");
+  return digests(file).at(-1)?.text ?? "";
+}
+
+function taskRecords(lab: Lab) {
+  const taskDir = join(lab.memoryHome, "profiles", "main", "tasks");
+  const RecordSchema = z.looseObject({
+    id: z.string(),
+    command: z.string(),
+    pid: z.number(),
+    startedAt: z.number(),
+    remindedAt: z.number(),
+  });
+  return readdirSync(taskDir)
+    .filter((name) => name.endsWith(".json"))
+    .map((name) => {
+      const path = join(taskDir, name);
+      const record = RecordSchema.parse(JSON.parse(readFileSync(path, "utf8")));
+      return Object.assign(record, { path });
+    });
+}
+
+function ageByThreeDays(lab: Lab): void {
+  for (const { path, ...record } of taskRecords(lab)) {
+    const startedAt = record.startedAt - THREE_DAYS_MS;
+    const remindedAt = record.remindedAt - THREE_DAYS_MS;
+    writeFileSync(path, JSON.stringify({ ...record, startedAt, remindedAt }));
+  }
+}
+
+function pretendTheDigestWasYesterday(file: string): void {
+  const today = new Date().toLocaleDateString("sv-SE");
+  const text = readFileSync(file, "utf8");
+  writeFileSync(file, text.replaceAll(`"day":"${today}"`, '"day":"2000-01-01"'));
+}
+
+function entryOf(digest: string, part: string): string {
+  const line = digest.split("\n").find((entry) => entry.startsWith("- ") && entry.includes(part));
+  assert.ok(line !== undefined, `no entry with ${part} in:\n${digest}`);
+  return line;
+}
+
+const idOf = (entry: string): string => entry.split(" ")[1] ?? "";
+
+void test("a chat closed at digest time catches up once, and can stop a watch by its id", async () => {
+  const lab = await setUp();
+  try {
+    const titled = job("titled");
+    const huge = job("huge", `python3 -c 'print(1)' ${"--very-long-option ".repeat(200)}|| true`);
+    const later = job("later");
+    const reminded = job("reminded");
+
+    lab.configure(DIGEST_NOT_YET);
+    const first = lab.open(["--chat", "main"]);
+    await first.say(
+      run(
+        background(titled, {
+          title: "release build",
+          remind_after: null,
+          waits_for: "CI on the release branch to pass",
+        }),
+        background(huge, { remind_after: null }),
+        background(later, { title: "muted later" }),
+        background(reminded, { title: "still reminding" }),
+      ),
+    );
+    const sessionFile = await first.sessionFile();
+    for (const name of ["titled", "huge", "later", "reminded"]) await lab.started(name);
+    const laterId = taskRecords(lab).find(({ command }) => command === later)?.id;
+    await first.say(
+      run({
+        name: "task",
+        args: { action: "remind", id: laterId, remind_after: null, waits_for: "the nightly sync" },
+      }),
+    );
+    assert.equal(digests(sessionFile).length, 0, "nothing before digest time");
+    await first.kill("SIGTERM");
+
+    ageByThreeDays(lab);
+    lab.configure(DIGEST_PASSED);
+    const second = lab.open(["--chat", "main"]);
+    const digest = await digestNumber(sessionFile, 1);
+    assert.match(digest, /not a message from the user/u);
+    assert.match(digest, /Stop any that is stale or no longer relevant/u);
+    assert.match(digest, /only the ones that need their decision/u);
+    assert.match(
+      entryOf(digest, "release build"),
+      /^- [0-9a-f]+ \(3d old\) release build - waits for: CI on the release branch to pass$/u,
+    );
+    assert.match(entryOf(digest, "muted later"), /waits for: the nightly sync$/u);
+    const long = entryOf(digest, "runs: echo");
+    assert.ok(long.length < 170, `a huge command is cut short, got ${long.length} characters`);
+    assert.equal(digest.includes("still reminding"), false, "tasks with reminders are left out");
+    assert.equal(digest.includes("Died without finishing"), false);
+
+    const id = idOf(entryOf(digest, "release build"));
+    await second.say(run({ name: "task", args: { action: "stop", id } }));
+    await until("the stopped watch to die", () => !isUp(lab.pid("titled")));
+    await second.close();
+
+    const third = lab.open(["--chat", "main"]);
+    await third.say("same day again");
+    await delay(500);
+    assert.equal(digests(sessionFile).length, 1, "once a day");
+    await third.close();
+
+    pretendTheDigestWasYesterday(sessionFile);
+    const nextDay = lab.open(["--chat", "main"]);
+    await until("the next day's digest", () => digests(sessionFile).at(-1)?.day !== "2000-01-01");
+    const again = digests(sessionFile).at(-1)?.text ?? "";
+    assert.equal(again.includes("release build"), false, "a stopped watch is gone");
+    assert.match(entryOf(again, "muted later"), /3d old/u);
+    await nextDay.close();
+  } finally {
+    await lab.cleanUp();
+  }
+});
+
+void test("watches that died in a reboot are in one digest, and are never reported again", async () => {
+  const lab = await setUp();
+  try {
+    const one = job("one");
+    const two = job("two");
+    const ordinary = job("ordinary");
+
+    lab.configure(DIGEST_NOT_YET);
+    const first = lab.open(["--chat", "main"]);
+    await first.say(
+      run(
+        background(one, { title: "watch one", remind_after: null }),
+        background(two, { title: "watch two", remind_after: null }),
+        background(ordinary, { title: "ordinary job" }),
+      ),
+    );
+    const sessionFile = await first.sessionFile();
+    for (const name of ["one", "two", "ordinary"]) await lab.started(name);
+    await first.kill("SIGKILL");
+    for (const { pid } of taskRecords(lab)) process.kill(-pid, "SIGKILL");
+    await until("the commands to die", () => !isUp(lab.pid("ordinary")));
+
+    ageByThreeDays(lab);
+    lab.configure(DIGEST_PASSED);
+    const second = lab.open(["--chat", "main"]);
+    const digest = await digestNumber(sessionFile, 1);
+    assert.match(digest, /Died without finishing/u);
+    assert.equal(digest.includes("Still running"), false);
+    assert.match(entryOf(digest, "watch one"), /3d old/u);
+    entryOf(digest, "watch two");
+    assert.equal(digest.includes("ordinary job"), false);
+    const report = await reportOf(sessionFile, ordinary);
+    assert.equal(report.status, "lost");
+    await second.say("noted");
+    await second.close();
+
+    pretendTheDigestWasYesterday(sessionFile);
+    const third = lab.open(["--chat", "main"]);
+    await third.say("anything else?");
+    await delay(500);
+    await third.close();
+    assert.equal(digests(sessionFile).length, 1, "nothing left to watch, so no message");
+    assert.deepEqual(
+      reports(sessionFile).map((entry) => entry.command),
+      [ordinary],
+      "the dead watches were only in the digest",
+    );
+    assert.equal(taskRecords(lab).length, 0);
+  } finally {
+    await lab.cleanUp();
+  }
+});
+
+async function nextDigestMinute(): Promise<string> {
+  const minute = 60_000;
+  let at = (Math.floor(Date.now() / minute) + 1) * minute;
+  if (at - Date.now() < 20_000) at += minute;
+  if (new Date(at).getDate() !== new Date().getDate()) {
+    await delay(at - Date.now() + 1000);
+    return nextDigestMinute();
+  }
+  return new Date(at).toTimeString().slice(0, 5);
+}
+
+void test("an open chat gets the digest at the set time, and none without watches", async () => {
+  const lab = await setUp();
+  try {
+    const watched = job("watched");
+    const time = await nextDigestMinute();
+    lab.configure(time);
+    const window = lab.open(["--chat", "main"]);
+    await window.say(run(background(watched, { title: "on time", remind_after: null })));
+    const sessionFile = await window.sessionFile();
+    await lab.started("watched");
+    assert.equal(digests(sessionFile).length, 0);
+
+    const digest = await digestNumber(sessionFile, 1, 120_000);
+    assert.ok(new Date().toTimeString().slice(0, 5) >= time, "not before the set time");
+    entryOf(digest, "on time");
+
+    lab.release("watched");
+    await reportOf(sessionFile, watched);
+    await window.close();
+    pretendTheDigestWasYesterday(sessionFile);
+    lab.configure(DIGEST_PASSED);
+    const quiet = lab.open(["--chat", "main"]);
+    await quiet.say("no watches left");
+    await delay(500);
+    await quiet.close();
+    assert.equal(digests(sessionFile).length, 1, "no watches, no message");
   } finally {
     await lab.cleanUp();
   }

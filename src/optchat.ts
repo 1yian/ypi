@@ -265,7 +265,11 @@ export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
       if (ctx.hasUI) inbox.start();
     }
     if (optchatActive && namedChatDir !== undefined) {
-      pi.events.emit(NAMED_CHAT_OPENED_EVENT, { dir: namedChatDir, hasUI: ctx.hasUI });
+      pi.events.emit(NAMED_CHAT_OPENED_EVENT, {
+        dir: namedChatDir,
+        hasUI: ctx.hasUI,
+        watchDigestTime: config.watchDigestTime,
+      });
     }
   });
 

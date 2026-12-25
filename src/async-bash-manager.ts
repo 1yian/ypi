@@ -58,6 +58,7 @@ type TaskStatus = "running" | "completed" | "failed" | "stopped" | "lost";
 export interface TaskSnapshot {
   readonly id: string;
   readonly title: string | undefined;
+  readonly waitsFor: string | undefined;
   readonly command: string;
   readonly cwd: string;
   readonly outputFile: string;
@@ -66,6 +67,7 @@ export interface TaskSnapshot {
   readonly backgroundReason: BackgroundReason | undefined;
   readonly startedAt: number;
   readonly lastOutputAt: number;
+  readonly remindedAt: number;
   readonly endedAt: number | undefined;
   readonly remindAfterSeconds: number | null;
   readonly exitCode: number | undefined;
@@ -123,6 +125,7 @@ export type BashExecutionResult =
 export interface RunBashOptions {
   readonly command: string;
   readonly title?: string;
+  readonly waitsFor?: string;
   readonly cwd: string;
   readonly env: NodeJS.ProcessEnv;
   readonly shellPath?: string;
@@ -145,6 +148,7 @@ export interface AsyncBashManagerOptions {
 interface ManagedTask {
   readonly id: string;
   readonly title: string | undefined;
+  waitsFor: string | undefined;
   readonly command: string;
   readonly cwd: string;
   readonly files: TaskFiles;
@@ -299,6 +303,7 @@ function toSnapshot(task: ManagedTask): TaskSnapshot {
   return {
     id: task.id,
     title: task.title,
+    waitsFor: task.waitsFor,
     command: task.command,
     cwd: task.cwd,
     outputFile: task.files.log,
@@ -307,6 +312,7 @@ function toSnapshot(task: ManagedTask): TaskSnapshot {
     backgroundReason: task.backgroundReason,
     startedAt: task.startedAt,
     lastOutputAt: task.lastOutputAt,
+    remindedAt: task.remindedAt,
     endedAt: task.endedAt,
     remindAfterSeconds: task.remindAfterSeconds,
     exitCode: task.exitCode,
@@ -413,7 +419,7 @@ function liveExitStatus(task: ManagedTask): ExitStatus | undefined {
 function newTask(
   fields: Pick<
     ManagedTask,
-    "id" | "title" | "command" | "cwd" | "files" | "startedAt" | "remindAfterSeconds"
+    "id" | "title" | "waitsFor" | "command" | "cwd" | "files" | "startedAt" | "remindAfterSeconds"
   >,
 ): ManagedTask {
   return {
@@ -447,6 +453,7 @@ function adoptedTask(root: string, record: TaskRecord): ManagedTask {
     ...newTask({
       id: record.id,
       title: record.title,
+      waitsFor: record.waitsFor,
       command: record.command,
       cwd: record.cwd,
       files: taskFiles(root, record.id),
@@ -466,6 +473,7 @@ function writeRecordOf(task: ManagedTask): void {
   writeTaskRecord(task.files, {
     id: task.id,
     title: task.title,
+    waitsFor: task.waitsFor,
     command: task.command,
     cwd: task.cwd,
     pid: task.pid,
@@ -762,7 +770,7 @@ export class AsyncBashManager {
     return toSnapshot(task);
   }
 
-  public updateReminder(id: string, remindAfter: number | null): TaskSnapshot {
+  public updateReminder(id: string, remindAfter: number | null, waitsFor?: string): TaskSnapshot {
     const task = this.requireTask(id);
     if (task.status !== "running") {
       throw new Error(`Task ${id} is not running (status: ${task.status})`);
@@ -772,6 +780,7 @@ export class AsyncBashManager {
       this.defaultRemindAfterSeconds,
     );
     task.remindedAt = Date.now();
+    task.waitsFor = waitsFor ?? task.waitsFor;
     writeRecordOf(task);
     this.armReminderTimer(task);
     return toSnapshot(task);
@@ -815,6 +824,7 @@ export class AsyncBashManager {
       task = newTask({
         id,
         title: options.title,
+        waitsFor: options.waitsFor,
         command: options.command,
         cwd: options.cwd,
         files: taskFiles(this.root, id),
