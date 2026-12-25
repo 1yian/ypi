@@ -6,6 +6,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   AssistantMessageComponent,
+  UserMessageComponent,
   createEventBus,
   discoverAndLoadExtensions,
   ExtensionRunner,
@@ -1939,7 +1940,7 @@ const renderReply = (text: string): string[] =>
     .map((line) => stripTerminalSequences(line).trimEnd())
     .filter((line) => line.length > 0);
 
-void test("each reply starts with a dot, its other lines sit under the text, and thinking has no dot", async () => {
+void test("a short line separates back-to-back replies, and none follows the user's own message", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ypi-marks-"));
   try {
     initTheme("dark");
@@ -1947,10 +1948,18 @@ void test("each reply starts with a dot, its other lines sit under the text, and
     assert.deepEqual(loaded.errors, []);
     assert.deepEqual(renderReply("First message, long enough that it has to wrap."), [
       " a private thought",
-      " • First message, long enough that it",
-      "   has to wrap.",
+      " ───",
+      " First message, long enough that it has",
+      " to wrap.",
     ]);
-    assert.deepEqual(renderReply("Second message."), [" a private thought", " • Second message."]);
+    assert.deepEqual(renderReply("Second message."), [
+      " a private thought",
+      " ───",
+      " Second message.",
+    ]);
+    new UserMessageComponent("A question").render(40);
+    assert.deepEqual(renderReply("Straight answer."), [" a private thought", " Straight answer."]);
+    assert.deepEqual(renderReply("One more."), [" a private thought", " ───", " One more."]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
