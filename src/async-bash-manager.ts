@@ -46,6 +46,7 @@ const OUTPUT_TAIL_MAX_CHARS = 4000;
 const OUTPUT_TAIL_MAX_LINES = 40;
 const LIVE_OUTPUT_MAX_BYTES = 64 * 1024;
 const FOREGROUND_BUFFER_MAX_BYTES = DEFAULT_MAX_BYTES * 2;
+const SCRIPT_OUTPUT_MAX_BYTES = 1024 * 1024;
 const EXIT_STDIO_GRACE_MS = 100;
 const POLL_MS = 100;
 const STREAM_UPDATE_THROTTLE_MS = 100;
@@ -95,6 +96,12 @@ interface ForegroundProgress {
   readonly fullOutputPath: string | undefined;
 }
 
+interface ScriptOutput {
+  readonly output: string;
+  readonly truncated: boolean;
+  readonly full_output_path?: string;
+}
+
 export type BashExecutionResult =
   | {
       readonly kind: "completed";
@@ -104,6 +111,7 @@ export type BashExecutionResult =
       readonly truncation: TruncationResult | undefined;
       readonly fullOutputPath: string | undefined;
       readonly wallTimeSeconds: number;
+      readonly scriptOutput: ScriptOutput;
     }
   | {
       readonly kind: "backgrounded";
@@ -334,6 +342,21 @@ function appendRollingBuffer(
     }
   }
   return total;
+}
+
+function readScriptOutput(path: string): ScriptOutput {
+  const fd = openSync(path, "r");
+  try {
+    const { size } = fstatSync(fd);
+    const buffer = Buffer.alloc(Math.min(size, SCRIPT_OUTPUT_MAX_BYTES));
+    const read = readSync(fd, buffer, 0, buffer.length, size - buffer.length);
+    const output = sanitizeOutput(buffer.toString("utf8", 0, read));
+    return size > buffer.length
+      ? { output, truncated: true, full_output_path: path }
+      : { output, truncated: false };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function formatCompletedOutput(
@@ -928,6 +951,7 @@ export class AsyncBashManager {
         const exitCode = task.exitCode ?? 1;
         const full = formatCompletedOutput(raw, task.files.log);
         const keepLog = full.truncation !== undefined || task.totalBytes > DEFAULT_MAX_BYTES;
+        const scriptOutput = readScriptOutput(task.files.log);
         if (!keepLog) rmSync(task.files.log, { force: true });
         resolve({
           kind: "completed",
@@ -937,6 +961,7 @@ export class AsyncBashManager {
           truncation: full.truncation,
           fullOutputPath: full.truncation === undefined ? undefined : task.files.log,
           wallTimeSeconds: Math.round((performance.now() - startedPerf) / 100) / 10,
+          scriptOutput,
         });
       };
 

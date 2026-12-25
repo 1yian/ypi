@@ -55,6 +55,19 @@ const tUnion = Type.Union.bind(Type);
 const tNull = Type.Null.bind(Type);
 const tLiteral = Type.Literal.bind(Type);
 
+const bashOutputSchema = tObject({
+  output: tString({ description: "Combined stdout and stderr, possibly truncated" }),
+  truncated: tBoolean(),
+  full_output_path: tOptional(tString({ description: "Full output, when truncated" })),
+  exit_code: tOptional(tNumber({ description: "Missing when the command is in the background" })),
+  wall_time_seconds: tOptional(tNumber()),
+  background_task_id: tOptional(
+    tString({
+      description: "Set when the command is still running; output then holds the task notice",
+    }),
+  ),
+});
+
 const remindAfterNumberSchema = tNumber({
   description:
     "Recurring reminder interval in seconds while running in the background (default: 1800, maximum: 86400)",
@@ -488,6 +501,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
       "Never fire-and-forget long-running work: assume this session runs forever and track every long-running job with a backgrounded bash task (run_in_background: true or auto-backgrounded) that exits when the job completes.",
     ],
     parameters: bashParamsSchema,
+    outputSchema: bashOutputSchema,
     ...(baseBash.renderCall !== undefined ? { renderCall: baseBash.renderCall } : {}),
     renderResult(result, options, theme, context) {
       const bg = parseBackgroundedTaskDetails(result.details);
@@ -564,6 +578,11 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
         return {
           content: [{ type: "text", text: result.xml }],
           details: bgDetails,
+          structuredContent: {
+            output: result.xml,
+            truncated: false,
+            background_task_id: result.task.id,
+          },
         };
       }
 
@@ -574,6 +593,11 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
       return {
         content: [{ type: "text", text: result.text }],
         details: completedDetails,
+        structuredContent: {
+          ...result.scriptOutput,
+          exit_code: result.exitCode,
+          wall_time_seconds: result.wallTimeSeconds,
+        },
         ...(result.isError ? { isError: true } : {}),
       };
     },

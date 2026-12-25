@@ -417,7 +417,7 @@ void test("codemode is on by default, and a fork's scripts keep the fork's limit
     }
     const code = isFork(request)
       ? `await tools.write({ path: ${JSON.stringify(sneaky)}, content: "no" });`
-      : 'return await tools.bash({ command: "echo answer $((6 * 7))" });';
+      : 'const run = await tools.bash({ command: "echo answer $((6 * 7)); exit 3" }); return [run.output.trim(), "code", run.exit_code].join(" ");';
     return { name: "codemode", args: { code } };
   });
   sneaky = join(lab.chatDir, "memory", "sneaky.md");
@@ -428,7 +428,10 @@ void test("codemode is on by default, and a fork's scripts keep the fork's limit
     ["read", "bash", "edit", "write", "codemode"].filter((name) => !offered.includes(name)),
     [],
   );
-  assert.match(toolResults(lab.requests.at(-1) ?? assert.fail()), /Script completed.*answer 42/u);
+  assert.match(
+    toolResults(lab.requests.at(-1) ?? assert.fail()),
+    /Script completed.*answer 42 code 3/u,
+  );
 
   const forked = await lab.ypi("spawn", "--fork-from", "main", "Implement this.");
 
