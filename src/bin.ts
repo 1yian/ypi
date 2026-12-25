@@ -15,7 +15,7 @@ if (argv[0] === "dream") {
 }
 
 if (argv[0] === "notify") {
-  process.exit(runNotifyCli(argv.slice(1)));
+  process.exit(await runNotifyCli(argv.slice(1)));
 }
 
 if (argv[0] === "recall") {

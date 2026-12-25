@@ -11,6 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { resolve } from "node:path";
+import { text as readAll } from "node:stream/consumers";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
 import { TASKS_BACKGROUND_FOREGROUND_EVENT } from "./async-bash-ui.ts";
@@ -39,7 +40,7 @@ function inboxDir(memoryHome: string): string {
   return resolve(chatPath(memoryHome, MAIN_CHAT), "inbox");
 }
 
-export function runNotifyCli(argv: readonly string[], env: NodeJS.ProcessEnv = process.env) {
+export async function runNotifyCli(argv: readonly string[], env: NodeJS.ProcessEnv = process.env) {
   if (argv.includes("--help") || argv.includes("-h")) {
     process.stdout.write(`${NOTIFY_HELP}\n`);
     return 0;
@@ -52,7 +53,7 @@ export function runNotifyCli(argv: readonly string[], env: NodeJS.ProcessEnv = p
   const named = fromUser || argv[0] === "--from";
   const from = (named ? (argv[1] ?? "") : "background job").trim();
   const words = named ? argv.slice(2) : argv;
-  const text = (words.length > 0 ? words.join(" ") : readFileSync(0, "utf8")).trim();
+  const text = (words.length > 0 ? words.join(" ") : await readAll(process.stdin)).trim();
   if (text.length === 0 || from.length === 0) {
     process.stderr.write(`${NOTIFY_HELP}\n`);
     return 2;

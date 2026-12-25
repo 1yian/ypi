@@ -1,17 +1,18 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { createEventBus } from "@earendil-works/pi-coding-agent";
 import { createInbox } from "../src/inbox.ts";
 
 const BIN = resolve(import.meta.dirname, "..", "src", "bin.ts");
 
 const FAKE_PI = `#!/usr/bin/env node
-const { mkdirSync, writeFileSync } = require("node:fs");
+const { existsSync, mkdirSync, writeFileSync } = require("node:fs");
 const { join } = require("node:path");
 const args = process.argv.slice(2);
 const id = args[args.indexOf("--session-id") + 1];
@@ -21,7 +22,7 @@ const dir = process.env.PI_CODING_AGENT_SESSION_DIR;
 if (args.includes("--chat")) process.exit(4);
 mkdirSync(dir, { recursive: true });
 const say = (role, text) => JSON.stringify({ type: "message", message: { role, content: [{ type: "text", text }] } });
-writeFileSync(join(dir, "2026_" + id + ".jsonl"), [JSON.stringify({ type: "session", version: 3, id, timestamp: new Date().toISOString(), cwd: process.cwd() }), say("user", task), say("assistant", "early note"), say("assistant", "answer to: " + task)].join("\\n") + "\\n");
+writeFileSync(join(dir, "2026_" + id + ".jsonl"), [JSON.stringify({ type: "session", version: 3, id, timestamp: new Date().toISOString(), cwd: process.cwd() }), say("user", task), say("assistant", "early note"), say("assistant", "answer to: " + task + (existsSync(process.env.YPI_FORK ?? "") ? " [forked]" : ""))].join("\\n") + "\\n");
 `;
 
 const FAKE_HERDR = `#!/usr/bin/env node
@@ -66,9 +67,22 @@ function setUp() {
       input,
       timeout: 20_000,
     });
+  const pipeLate = async (args: readonly string[], input: string) => {
+    const child = spawn(process.execPath, [BIN, ...args], { cwd: dir, env });
+    let stdout = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+    });
+    const closed = once(child, "close");
+    await delay(1500);
+    child.stdin.end(input);
+    await closed;
+    return { status: child.exitCode, stdout };
+  };
   return {
     dir,
     run,
+    pipeLate,
     cleanUp: () => {
       rmSync(dir, { recursive: true, force: true });
     },
@@ -90,6 +104,18 @@ void test("ypi spawn returns the worker's final answer and reports a crash", () 
     assert.match(crashed.stderr, /scout stopped early/u);
 
     assert.equal(run(["spawn", "no name given"]).status, 2);
+  } finally {
+    cleanUp();
+  }
+});
+
+void test("a task or note piped in after the command starts is still read", async () => {
+  const { pipeLate, cleanUp } = setUp();
+  try {
+    const late = await pipeLate(["spawn", "--name", "slow"], "written late");
+    assert.equal(late.status, 0);
+    assert.equal(late.stdout.trim(), "answer to: written late");
+    assert.equal((await pipeLate(["notify"], "a late note")).status, 0);
   } finally {
     cleanUp();
   }
@@ -117,6 +143,32 @@ void test("inside Herdr, workers share one crew tab, split its panes, and still 
     const calls = readFileSync(join(dir, "calls"), "utf8").trim().split("\n");
     assert.equal(calls.filter((call) => call === "tab create").length, 1);
     assert.equal(calls.filter((call) => call === "pane split").length, 3);
+  } finally {
+    cleanUp();
+  }
+});
+
+void test("a fork gets the chat's copy both headless and in a Herdr pane, and only a fork takes --allow-tools", () => {
+  const { dir, run, cleanUp } = setUp();
+  const home = join(dir, "home");
+  const env = { OPTCHAT_HOME: home };
+  try {
+    const runs = join(home, "profiles", "main", "runs");
+    mkdirSync(runs, { recursive: true });
+    const point = { session: "s", cwd: dir, provider: "p", model: "m", thinking: "low" };
+    writeFileSync(join(runs, "fork-point.json"), JSON.stringify({ ...point, messages: [] }));
+
+    const args = ["spawn", "--fork-from", "main", "Implement this."];
+    for (const herdr of ["", "1"]) {
+      const forked = run(args, { ...env, HERDR_ENV: herdr });
+      assert.equal(forked.status, 0, forked.stderr);
+      assert.match(forked.stdout, /You are a fork[^]*Implement this\. \[forked\]/u);
+    }
+
+    assert.equal(run(["spawn", "--name", "a", "--allow-tools", "read", "x"], env).status, 2);
+    const nested = run(args, { ...env, YPI_IN_FORK: "1" });
+    assert.equal(nested.status, 1);
+    assert.match(nested.stderr, /A fork cannot fork again/u);
   } finally {
     cleanUp();
   }

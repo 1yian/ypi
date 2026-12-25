@@ -84,6 +84,16 @@ const DreamMergeSchema = z.object({
 
 export type DreamMergeResult = z.infer<typeof DreamMergeSchema>;
 
+const DreamUsageSchema = z.object({
+  input: z.number(),
+  output: z.number(),
+  cacheRead: z.number(),
+  cacheWrite: z.number(),
+  cost: z.number(),
+});
+
+export type DreamUsage = z.infer<typeof DreamUsageSchema>;
+
 const DreamRunSchema = z.object({
   runId: z.string().min(1),
   profile: z.string(),
@@ -93,6 +103,7 @@ const DreamRunSchema = z.object({
   status: DreamStatusSchema,
   model: z.string().optional(),
   turns: z.number().optional(),
+  usage: DreamUsageSchema.optional(),
   reviewFromId: z.number().optional(),
   reviewToId: z.number().optional(),
   totalMessages: z.number().optional(),
@@ -1059,6 +1070,13 @@ export function formatDreamRun(record: DreamRunRecord): string {
   ];
   if (record.model !== undefined) lines.push(`model: ${record.model}`);
   if (record.turns !== undefined) lines.push(`turns: ${record.turns}`);
+  if (record.usage !== undefined) {
+    const { input, output, cacheRead, cacheWrite, cost } = record.usage;
+    lines.push(
+      `tokens: input ${input}, cache read ${cacheRead}, cache write ${cacheWrite}, output ${output}`,
+      `cost: $${cost.toFixed(3)}`,
+    );
+  }
   if (record.reviewFromId !== undefined && record.reviewToId !== undefined) {
     lines.push(
       `messagesReviewed: ${record.reviewFromId}..${record.reviewToId} (total: ${record.totalMessages ?? 0})`,

@@ -15,6 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { text as readAll } from "node:stream/consumers";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -313,7 +314,8 @@ async function withForkJob<T>(request: ForkRequest, run: (job: Job) => Promise<T
 }
 
 export function runForkHeadless(request: ForkRequest, timeoutMs: number) {
-  return withForkJob(request, (job) => {
+  const env = { ...request.env, HERDR_ENV: "" };
+  return withForkJob({ ...request, env }, (job) => {
     const { timedOut } = runHeadless(job, timeoutMs);
     return { ...readAnswer(job), timedOut };
   });
@@ -378,7 +380,9 @@ export async function runSpawnCli(argv: readonly string[]): Promise<number> {
     process.stdout.write(`${SPAWN_HELP}\n`);
     return 0;
   }
-  const task = (positionals.length > 0 ? positionals.join(" ") : readFileSync(0, "utf8")).trim();
+  const task = (
+    positionals.length > 0 ? positionals.join(" ") : await readAll(process.stdin)
+  ).trim();
   const forking = values["fork-from"] !== undefined;
   const name = values.name ?? (forking ? "fork" : undefined);
   const orphaned = !forking && values["allow-tools"] !== undefined;

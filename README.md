@@ -135,9 +135,28 @@ Run `/calm` inside Pi to toggle zen focus mode (persisted to `~/.pi/agent/ypi-ca
 
 ## Workers and messages
 
-- **`ypi spawn --name <name> "task"`** runs a `ypi` worker, waits for it, and prints its final answer. Run it as a background bash job and the chat stays free, then wakes with the answer. Pipe a longer task in on stdin, and use `--cwd` or `--model` to choose where and with what it runs.
+- **`ypi spawn --name <name> "task"`** runs a `ypi` worker, waits for it, and prints its final answer. Run it as a background bash job and the chat stays free, then wakes with the answer. Pipe a longer task in on stdin, and use `--cwd`, `--model`, or `--thinking` to choose where and with what it runs. `--usage <file>` writes the worker's turns, tokens, and cost as JSON.
 - Inside [Herdr](https://herdr.dev), each worker gets a live pane in a `crew` tab, so you can watch it or type to it. The pane closes when the worker finishes. Elsewhere the worker runs without a screen.
 - **`ypi notify --from <name> "message"`** leaves a message for the chat named `main` and wakes it. If that chat is closed, the message arrives when it next opens. Use it from cron, launchd, or any script. When the words are your own, arriving from somewhere else such as a chat app, use `--from-user <channel>` instead: the note then says it is from you and that the reply has to go back through that channel. Your own words reach a busy chat between steps, as if you had typed them, while automated notes wait until it is done.
+
+## Forks
+
+`ypi spawn --fork-from main "Implement this."` starts a worker that is a copy of the `main` chat instead of a blank one. It gets what the chat's model saw at its last reply - the memory view and the live messages - with the same system prompt, tools, model, and thinking level, so its first request reads the chat's prompt cache instead of paying for the context again. It runs in the chat's folder unless `--cwd` says otherwise.
+
+- The worker already has the whole conversation, so keep the task short.
+- It works while the chat is open and mid-turn, such as when the chat forks itself from a bash command. Tool calls still running in the chat look finished without a result to the fork.
+- It is told it is a fork, to do only its task and not act on anything else in the conversation. Only its final answer comes back.
+- It never writes to the chat: memory is off in the fork, `write` and `edit` refuse the chat's folder, `ypi notify` is refused, and it cannot fork again. `bash` is not sandboxed. `--allow-tools read,bash` refuses every other tool while keeping the tool list, and so the cache, unchanged.
+- `--model` changes the model. A different model or provider account cannot reuse the cache. On Anthropic models that set effort per message, a different `--thinking` level keeps it.
+- The chat saves its copy after every reply, in `runs/fork-point.json` in its folder, so a chat can be forked once it has answered a message with this version of ypi.
+
+The prompt cache lasts 5 minutes by default, so a fork of an idle chat writes the whole context to the cache again.
+
+## Dreams
+
+Every night, ypi dreams about the `main` chat: it reviews the messages since the last dream and updates the chat's memory files and `AGENTS.md`. The dream runs as a fork of the chat, with its instructions as the next message. It may only read, search, and write its own staging copy, which is merged into the live files afterwards. Deleting a memory file means writing it empty.
+
+It uses the chat's model, so it can read the chat's cache, at `low` thinking. `dream.model` with `dream.provider`, and `dream.thinking`, in `optchat.json` override them, and `dream.enabled: false` or `YPI_DREAM=0` turns dreams off. `ypi dream --status` and `--log` show what the last one did and what it cost.
 
 ## Reading a chat from scripts
 

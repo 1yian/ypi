@@ -34,6 +34,7 @@ import {
   type DreamMergeResult,
   type DreamStaging,
   type DreamState,
+  type DreamUsage,
   type ReadOnlyOptChatSnapshot,
 } from "./dream-store.ts";
 import { hasForkPoint } from "./fork.ts";
@@ -61,6 +62,7 @@ interface DreamExecutionOutput {
   readonly summary: string;
   readonly turns: number;
   readonly model: string;
+  readonly usage?: DreamUsage;
 }
 
 type DreamExecutor = (input: DreamExecutionInput) => Promise<DreamExecutionOutput>;
@@ -122,6 +124,8 @@ function dreamConfigWithoutOptChat(): ResolvedDreamConfig {
   };
 }
 
+const DREAM_THINKING = "low";
+
 const DREAM_TOOLS = ["read", "write", "edit", "find", "ls", "grep", "Grep", "zoom", "date"];
 
 const DREAM_INSTRUCTIONS = `This message is the scheduled nightly dream, not something the user typed. For it, you are a background memory consolidation agent.
@@ -139,7 +143,7 @@ async function executeDreamFork(input: DreamExecutionInput): Promise<DreamExecut
       name: "dream",
       task: `${DREAM_INSTRUCTIONS}\n\n${input.prompt}`,
       model: provider === undefined || model === undefined ? undefined : `${provider}/${model}`,
-      thinking,
+      thinking: thinking ?? DREAM_THINKING,
       allowTools: DREAM_TOOLS,
       writeRoot: staging.root,
       maxTurns,
@@ -147,14 +151,14 @@ async function executeDreamFork(input: DreamExecutionInput): Promise<DreamExecut
     },
     timeoutMs,
   );
-  const { turns } = answer.usage;
+  const { turns, model: ran, ...usage } = answer.usage;
   if (answer.timedOut) throw new Error(`Dream timed out after ${timeoutMs}ms.`);
   if (turns > maxTurns) throw new Error(`Dream exceeded max turns (${maxTurns}).`);
   if (!answer.finished) {
     const reason = answer.problem ?? "the model stopped early";
     throw new Error(`Dream did not finish its answer: ${reason}`);
   }
-  return { summary: answer.text || "Nothing to update.", turns, model: answer.usage.model };
+  return { summary: answer.text || "Nothing to update.", turns, model: ran, usage };
 }
 
 function computeReviewStartMessageId(
@@ -257,6 +261,7 @@ function commitDreamSuccess(params: {
     status: "ok",
     model: output.model,
     turns: output.turns,
+    usage: output.usage,
     reviewFromId: startMessageId,
     reviewToId: snapshot.lastMessageId,
     totalMessages: snapshot.messageCount,
