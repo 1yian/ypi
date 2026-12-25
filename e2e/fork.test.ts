@@ -408,3 +408,34 @@ void test("the nightly dream runs as a fork of main and lands its notes", async 
   assert.deepEqual(readdirSync(join(lab.chatDir, "memory")), ["teapot.md"]);
   assert.equal(readFileSync(join(lab.chatDir, "memory", "teapot.md"), "utf8"), "violet\n");
 });
+
+void test("codemode is on by default, and a fork's scripts keep the fork's limits", async (t) => {
+  let sneaky = "";
+  const lab = await setUp(t, (request) => {
+    if (/Script (completed|failed)/u.test(JSON.stringify(conversation(request).at(-1)))) {
+      return "done";
+    }
+    const code = isFork(request)
+      ? `await tools.write({ path: ${JSON.stringify(sneaky)}, content: "no" });`
+      : 'return await tools.bash({ command: "echo answer $((6 * 7))" });';
+    return { name: "codemode", args: { code } };
+  });
+  sneaky = join(lab.chatDir, "memory", "sneaky.md");
+
+  await lab.say("add it up in a script");
+  const offered = lab.requests[0]?.tools.map((tool) => tool.name) ?? [];
+  assert.deepEqual(
+    ["read", "bash", "edit", "write", "codemode"].filter((name) => !offered.includes(name)),
+    [],
+  );
+  assert.match(toolResults(lab.requests.at(-1) ?? assert.fail()), /Script completed.*answer 42/u);
+
+  const forked = await lab.ypi("spawn", "--fork-from", "main", "Implement this.");
+
+  assert.equal(forked.code, 0, forked.stderr);
+  assert.match(
+    toolResults(lab.requests.at(-1) ?? assert.fail()),
+    /Script failed.*A fork never writes to the chat it was forked from\./u,
+  );
+  assert.equal(existsSync(sneaky), false);
+});

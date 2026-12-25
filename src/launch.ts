@@ -110,6 +110,7 @@ function hasFlag(argv: readonly string[], names: readonly string[]): boolean {
 }
 
 const CHAT_FLAGS = ["--chat", "--optchat-profile"];
+const NO_TOOL_FLAGS = ["--no-tools", "-nt", "--no-builtin-tools", "-nbt"];
 
 interface YpiFlags {
   readonly isolated: boolean;
@@ -304,9 +305,10 @@ export function buildPiLaunchPlan(
   const { chat, args } = planChat(flags.chat, rest, interactive, cwd, env);
 
   const injected: string[] = [
-    ...(isolated && !userDisabledExtensions ? ["--no-extensions"] : []),
+    ...(isolated && !userDisabledExtensions ? ["--no-extensions", "-e", "builtin:codemode"] : []),
     ...collectExtensionArgs(packageRoot, ignoreGlobalSettings, configuredSources),
     ...collectThemeArgs(packageRoot, rest, env),
+    ...(hasFlag(rest, NO_TOOL_FLAGS) ? [] : ["--tools", "+codemode"]),
   ];
 
   return {

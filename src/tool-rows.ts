@@ -88,6 +88,12 @@ function shortenPath(path: string, cwd: string): string {
   return path;
 }
 
+function describeScript(code: string): string {
+  const used = new Set(Array.from(code.matchAll(/\btools\.(\w+)/gu), (match) => match[1] ?? ""));
+  if (used.size > 0) return [...used].join(", ");
+  return oneLine(code.split("\n").find((line) => !line.startsWith("//")) ?? "");
+}
+
 function describeCall(row: ToolRow): string {
   const lower = row.name.toLowerCase();
   if (lower === "bash") {
@@ -98,6 +104,7 @@ function describeCall(row: ToolRow): string {
     const first: unknown = row.args["queries"][0];
     if (typeof first === "string") return oneLine(first);
   }
+  if (lower === "codemode") return describeScript(readString(row.args, ["code"]));
   const pattern = readString(row.args, ["pattern", "query"]);
   const path = readString(row.args, ["path", "file_path", "filePath"]);
   if (pattern.length > 0) {
