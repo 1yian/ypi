@@ -13,12 +13,14 @@ import {
 import { resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
+import { TASKS_BACKGROUND_FOREGROUND_EVENT } from "./async-bash-ui.ts";
 import { OPTCHAT_COMPACTING_EVENT, parseCompactingEvent } from "./activity.ts";
 import { MAIN_CHAT } from "./memory-prompts.ts";
 import { chatPath, resolveMemoryHome } from "./config.ts";
 
 const INBOX_MESSAGE_TYPE = "ypi-inbox";
 const NOTE_SUFFIX = ".md";
+const FROM_USER = "Message from the user, sent through";
 
 const NOTIFY_HELP = [
   "ypi notify - Leave a message for the main chat, which wakes to read it",
@@ -54,7 +56,7 @@ export function runNotifyCli(argv: readonly string[], env: NodeJS.ProcessEnv = p
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const path = resolve(dir, `${Date.now()}-${randomUUID().slice(0, 8)}${NOTE_SUFFIX}`);
   const heading = fromUser
-    ? `Message from the user, sent through ${from}. They only see a reply sent back through ${from}`
+    ? `${FROM_USER} ${from}. They only see a reply sent back through ${from}`
     : `Automated message from ${from}, not from the user`;
   writeFileSync(`${path}.tmp`, `${heading}:\n\n${text}\n`, { mode: 0o600 });
   renameSync(`${path}.tmp`, path);
@@ -99,9 +101,11 @@ export function createInbox(pi: InboxHost, memoryHome: string) {
       const content = readNote(resolve(dir, note));
       if (content === undefined) continue;
       sent.add(note);
+      const fromUser = content.startsWith(FROM_USER);
+      if (fromUser) pi.events.emit(TASKS_BACKGROUND_FOREGROUND_EVENT, {});
       pi.sendMessage(
         { customType: INBOX_MESSAGE_TYPE, content, display: true, details: { note } },
-        { triggerTurn: true, deliverAs: "followUp" },
+        { triggerTurn: true, deliverAs: fromUser ? "steer" : "followUp" },
       );
     }
   };

@@ -139,9 +139,15 @@ void test("ypi notify reaches an open chat at once, and waits for a closed one",
       }
     };
     let isStreaming = false;
+    const deliveries: (string | undefined)[] = [];
+    const events = createEventBus();
+    let movedAside = 0;
+    events.on("ypi:tasks-background-foreground", () => {
+      movedAside += 1;
+    });
     const inbox = createInbox(
       {
-        events: createEventBus(),
+        events,
         on: (name: string, handler: (...args: never[]) => unknown) => {
           handlers.set(name, handler);
           return () => {
@@ -151,6 +157,7 @@ void test("ypi notify reaches an open chat at once, and waits for a closed one",
         sendMessage: (message, options) => {
           assert.equal(options?.triggerTurn, true, "a note wakes the chat");
           received.push(JSON.stringify(message.content));
+          deliveries.push(options.deliverAs);
           if (!isStreaming) emit("message_end", { message });
           arrivals.dispatchEvent(new Event("arrived"));
         },
@@ -173,6 +180,12 @@ void test("ypi notify reaches an open chat at once, and waits for a closed one",
     assert.equal(run(["notify", "--from-user", "Discord"], env, "Second note.\n").status, 0);
     await next;
     assert.equal(received.length, 2);
+    assert.deepEqual(
+      deliveries,
+      ["followUp", "steer"],
+      "only the user's own words interrupt a working chat",
+    );
+    assert.equal(movedAside, 1, "a running command moves aside for the user, not for a job");
     assert.equal(readdirSync(waiting).length, 2, "a queued note is kept until the chat has it");
 
     isStreaming = false;

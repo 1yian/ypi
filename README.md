@@ -121,7 +121,7 @@ Run `/calm` inside Pi to toggle zen focus mode (persisted to `~/.pi/agent/ypi-ca
 
 - **`ypi spawn --name <name> "task"`** runs a `ypi` worker, waits for it, and prints its final answer. Run it as a background bash job and the chat stays free, then wakes with the answer. Pipe a longer task in on stdin, and use `--cwd` or `--model` to choose where and with what it runs.
 - Inside [Herdr](https://herdr.dev), each worker gets a live pane in a `crew` tab, so you can watch it or type to it. The pane closes when the worker finishes. Elsewhere the worker runs without a screen.
-- **`ypi notify --from <name> "message"`** leaves a message for the chat named `main` and wakes it. If that chat is closed, the message arrives when it next opens. Use it from cron, launchd, or any script. When the words are your own, arriving from somewhere else such as a chat app, use `--from-user <channel>` instead: the note then says it is from you and that the reply has to go back through that channel.
+- **`ypi notify --from <name> "message"`** leaves a message for the chat named `main` and wakes it. If that chat is closed, the message arrives when it next opens. Use it from cron, launchd, or any script. When the words are your own, arriving from somewhere else such as a chat app, use `--from-user <channel>` instead: the note then says it is from you and that the reply has to go back through that channel. Your own words reach a busy chat between steps, as if you had typed them, while automated notes wait until it is done.
 
 ## Development
 
