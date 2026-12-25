@@ -111,6 +111,13 @@ void test("ypi recall prints a large view whole and finds a configured chat from
   });
   assert.equal(view.status, 0, view.stderr);
   assert.ok(view.stdout.length > 100_000);
+  const cut = spawnSync("sh", ["-c", `"${process.execPath}" "${BIN}" recall | head -n 1`], {
+    encoding: "utf8",
+    env: { ...process.env, OPTCHAT_HOME: chat.memoryHome },
+    timeout: 20_000,
+  });
+  assert.equal(cut.stdout, "<chat>\n");
+  assert.equal(cut.stderr, "");
   assert.ok(
     view.stdout.endsWith("2999+1|user: message number 2999 about the violet tea\n</chat>\n"),
   );

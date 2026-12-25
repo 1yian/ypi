@@ -66,6 +66,9 @@ function answer(
 
 function print(stream: NodeJS.WriteStream, text: string): Promise<void> {
   return new Promise((_resolve) => {
+    stream.once("error", () => {
+      _resolve();
+    });
     stream.write(`${text}\n`, () => {
       _resolve();
     });
