@@ -48,7 +48,8 @@ const SPAWN_HELP = [
   "  --usage <file>        Write the worker's turns, tokens, and cost to this JSON file",
   "",
   "Inside Herdr the worker runs live in a pane of the crew tab, where you can watch it or",
-  "type to it. The pane closes when the worker finishes. Elsewhere it runs without a screen.",
+  "type to it. The pane closes when the worker finishes, or when ypi spawn itself is",
+  "stopped or killed. Elsewhere it runs without a screen.",
   "Prints the worker's final answer. Exits non-zero if the worker did not finish.",
 ].join("\n");
 
@@ -244,8 +245,12 @@ function workerScript(job: Job, dir: string): string {
     `printf %s ${code} > ${partial}; mv ${partial} ${quote(join(dir, "exit"))}`;
   return [
     `trap ${quote(`${finish("129")}; exit 129`)} HUP TERM`,
+    `{ while kill -0 ${String(process.pid)}; do sleep 1; done; kill -HUP 0; } </dev/null >/dev/null 2>&1 &`,
+    "spawner_watch=$!",
     `${command} "$(cat ${quote(join(dir, "task.md"))})"`,
-    finish("$?"),
+    "code=$?",
+    "kill $spawner_watch",
+    finish("$code"),
     "",
   ].join("\n");
 }

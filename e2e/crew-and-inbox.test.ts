@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import test from "node:test";
@@ -18,6 +26,11 @@ const args = process.argv.slice(2);
 const id = args[args.indexOf("--session-id") + 1];
 const task = args.at(-1);
 if (task === "crash") process.exit(3);
+if (task === "linger") {
+writeFileSync(join(process.env.FAKE_HERDR_DIR, "worker"), String(process.pid));
+setInterval(() => {}, 1000);
+return;
+}
 const dir = process.env.PI_CODING_AGENT_SESSION_DIR;
 if (args.includes("--chat")) process.exit(4);
 mkdirSync(dir, { recursive: true });
@@ -79,9 +92,17 @@ function setUp() {
     await closed;
     return { status: child.exitCode, stdout };
   };
+  const start = (args: readonly string[], extra: NodeJS.ProcessEnv = {}) =>
+    spawn(process.execPath, [BIN, ...args], {
+      cwd: dir,
+      env: { ...env, ...extra },
+      stdio: "ignore",
+      detached: true,
+    });
   return {
     dir,
     run,
+    start,
     pipeLate,
     cleanUp: () => {
       rmSync(dir, { recursive: true, force: true });
@@ -145,6 +166,40 @@ void test("inside Herdr, workers share one crew tab, split its panes, and still 
     assert.equal(calls.filter((call) => call === "tab create").length, 1);
     assert.equal(calls.filter((call) => call === "pane split").length, 3);
   } finally {
+    cleanUp();
+  }
+});
+
+const alive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+async function until(done: () => boolean, what: string): Promise<void> {
+  for (let attempt = 0; attempt < 100 && !done(); attempt += 1) await delay(100);
+  assert.ok(done(), what);
+}
+
+void test("killing ypi spawn, as stopping its task does, ends the worker in its Herdr pane", async () => {
+  const { dir, start, cleanUp } = setUp();
+  const record = join(dir, "worker");
+  const spawned = start(["spawn", "--name", "stopped", "linger"], { HERDR_ENV: "1" });
+  let worker = 0;
+  try {
+    await until(() => existsSync(record) && readFileSync(record, "utf8") !== "", "worker starts");
+    worker = Number(readFileSync(record, "utf8"));
+    await delay(2000);
+    assert.ok(alive(worker), "the worker runs while ypi spawn does");
+
+    assert.ok(spawned.pid !== undefined);
+    process.kill(-spawned.pid, "SIGKILL");
+    await until(() => !alive(worker), "the worker is gone once ypi spawn is killed");
+  } finally {
+    if (worker !== 0 && alive(worker)) process.kill(worker, "SIGKILL");
     cleanUp();
   }
 });
