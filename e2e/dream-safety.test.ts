@@ -12,15 +12,14 @@ import {
 } from "node:fs";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { z } from "zod";
 import { runDream, type DreamExecutionInput } from "../src/dream.ts";
 import { acquireDreamLock, dreamLockPath, loadDreamState } from "../src/dream-store.ts";
-import { createDreamScopedTools } from "../src/dream-tools.ts";
 
 const BIN = resolve(import.meta.dirname, "..", "src", "bin.ts");
+const PI = resolve(import.meta.dirname, "..", "node_modules", ".bin", "pi");
 
 const MessageSchema = z.object({ role: z.string(), content: z.unknown() });
 const FunctionSchema = z.object({ name: z.string(), description: z.string() });
@@ -33,7 +32,10 @@ const RequestSchema = z.object({
 type ModelRequest = z.infer<typeof RequestSchema>;
 
 interface ModelReply {
-  readonly calls?: readonly { readonly name: string; readonly args: Record<string, unknown> }[];
+  readonly calls?: readonly {
+    readonly name: string;
+    readonly args: Record<string, unknown> | ((notes: string) => Record<string, unknown>);
+  }[];
   readonly text?: string;
   readonly finish?: "stop" | "length";
 }
@@ -56,7 +58,7 @@ function writeHistory(dataDir: string, texts: readonly string[], firstDate: Date
 }
 
 function createSandbox(t: TestContext, notes: Readonly<Record<string, string>>): Sandbox {
-  const dir = mkdtempSync(join(tmpdir(), "ypi-dream-safety-"));
+  const dir = mkdtempSync("/tmp/ypi-dream-");
   t.after(() => {
     rmSync(dir, { recursive: true, force: true });
   });
@@ -83,6 +85,36 @@ function streamChunk(delta: object, finishReason: string | null): string {
   return `data: ${JSON.stringify(chunk)}\n\n`;
 }
 
+async function runYpi(
+  sandbox: Sandbox,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv = {},
+): Promise<{ readonly code: number | null; readonly output: string }> {
+  const child = spawn(process.execPath, [BIN, ...args], {
+    cwd: sandbox.dir,
+    env: {
+      PATH: process.env["PATH"],
+      HOME: sandbox.dir,
+      TMPDIR: sandbox.dir,
+      PI_CODING_AGENT_DIR: sandbox.agentDir,
+      OPTCHAT_HOME: sandbox.memoryHome,
+      PI_OFFLINE: "1",
+      YPI_PI_BIN: PI,
+      YPI_ISOLATED: "1",
+      ...env,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  const collect = (chunk: Buffer): void => {
+    output += chunk.toString("utf8");
+  };
+  child.stdout.on("data", collect);
+  child.stderr.on("data", collect);
+  await once(child, "close");
+  return { code: child.exitCode, output };
+}
+
 async function serveModel(
   t: TestContext,
   sandbox: Sandbox,
@@ -90,6 +122,7 @@ async function serveModel(
   maxTurns: number,
 ): Promise<readonly ModelRequest[]> {
   const requests: ModelRequest[] = [];
+  let notes = "";
   const server = createServer((request, response) => {
     let body = "";
     request.setEncoding("utf8");
@@ -97,8 +130,18 @@ async function serveModel(
       body += chunk;
     });
     request.on("end", () => {
+      const parsed = RequestSchema.parse(JSON.parse(body));
+      const asked = JSON.stringify(parsed.messages);
+      if (!asked.includes("You are a fork")) {
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        response.end(
+          `${streamChunk({ role: "assistant", content: "noted" }, null)}${streamChunk({}, "stop")}data: [DONE]\n\n`,
+        );
+        return;
+      }
+      notes = /Memory directory: `([^`]+)`/u.exec(asked)?.[1] ?? notes;
       const reply = replies[requests.length] ?? { text: "out of script" };
-      requests.push(RequestSchema.parse(JSON.parse(body)));
+      requests.push(parsed);
       const delta =
         reply.calls === undefined
           ? { role: "assistant", content: reply.text }
@@ -108,7 +151,10 @@ async function serveModel(
                 index,
                 id: `call_${requests.length}_${index}`,
                 type: "function",
-                function: { name, arguments: JSON.stringify(args) },
+                function: {
+                  name,
+                  arguments: JSON.stringify(typeof args === "function" ? args(notes) : args),
+                },
               })),
             };
       const finish = reply.finish ?? (reply.calls === undefined ? "stop" : "tool_calls");
@@ -138,43 +184,27 @@ async function serveModel(
     }),
   );
   writeFileSync(
-    join(sandbox.agentDir, "optchat.json"),
-    JSON.stringify({ dream: { provider: "local", model: "scripted", maxTurns } }),
+    join(sandbox.agentDir, "settings.json"),
+    JSON.stringify({ defaultProvider: "local", defaultModel: "scripted" }),
   );
+  writeFileSync(
+    join(sandbox.agentDir, "optchat.json"),
+    JSON.stringify({ memoryHome: sandbox.memoryHome, dream: { maxTurns } }),
+  );
+  const parent = await runYpi(sandbox, ["--chat", "main", "-p", "keep this in mind"], {
+    YPI_DREAM: "0",
+  });
+  assert.equal(parent.code, 0, parent.output);
   return requests;
 }
 
-async function runDreamCommand(
-  sandbox: Sandbox,
-  args: readonly string[],
-  env: NodeJS.ProcessEnv = {},
-): Promise<{ readonly code: number | null; readonly output: string }> {
-  const child = spawn(process.execPath, [BIN, "dream", ...args], {
-    cwd: sandbox.dir,
-    env: {
-      PATH: process.env["PATH"],
-      HOME: sandbox.dir,
-      TMPDIR: sandbox.dir,
-      PI_CODING_AGENT_DIR: sandbox.agentDir,
-      OPTCHAT_HOME: sandbox.memoryHome,
-      ...env,
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let output = "";
-  const collect = (chunk: Buffer): void => {
-    output += chunk.toString("utf8");
-  };
-  child.stdout.on("data", collect);
-  child.stderr.on("data", collect);
-  await once(child, "close");
-  return { code: child.exitCode, output };
+function runDreamCommand(sandbox: Sandbox, args: readonly string[], env: NodeJS.ProcessEnv = {}) {
+  return runYpi(sandbox, ["dream", ...args], env);
 }
 
 function dreamWith(sandbox: Sandbox, act: (input: DreamExecutionInput) => unknown) {
   return runDream({
     memoryHome: sandbox.memoryHome,
-    agentDir: sandbox.agentDir,
     execute: async (input) => {
       await act(input);
       return { summary: "done", turns: 1, model: "scripted" };
@@ -191,7 +221,7 @@ function readNotes(sandbox: Sandbox): Record<string, string> {
   );
 }
 
-void test("a real dream session only gets the scoped tools, and its edits reach memory through staging", async (t) => {
+void test("a forked dream writes only through staging, and an emptied note is deleted", async (t) => {
   const sandbox = createSandbox(t, { "topic.md": "important\n", "old.md": "stale\n" });
   const livePath = join(sandbox.memoryDir, "topic.md");
   const requests = await serveModel(
@@ -208,9 +238,12 @@ void test("a real dream session only gets the scoped tools, and its edits reach 
         calls: [
           {
             name: "edit",
-            args: { path: "memory/topic.md", oldText: "important", newText: "teapot" },
+            args: (notes) => ({
+              path: `${notes}/topic.md`,
+              edits: [{ oldText: "important", newText: "teapot" }],
+            }),
           },
-          { name: "delete_file", args: { path: "memory/old.md" } },
+          { name: "write", args: (notes) => ({ path: `${notes}/old.md`, content: "" }) },
         ],
       },
       { text: "Noted the teapot." },
@@ -223,37 +256,18 @@ void test("a real dream session only gets the scoped tools, and its edits reach 
   assert.equal(code, 0, output);
   assert.match(output, /Noted the teapot\./u);
   assert.equal(requests.length, 3);
-  for (const { tools } of requests) {
-    assert.deepEqual(tools.map((tool) => tool.function.name).toSorted(), [
-      "date",
-      "delete_file",
-      "edit",
-      "find",
-      "grep",
-      "ls",
-      "read",
-      "write",
-      "zoom",
-    ]);
-    for (const name of ["write", "edit", "delete_file"]) {
-      const tool = tools.find((candidate) => candidate.function.name === name);
-      assert.match(tool?.function.description ?? "", /dream\/staging\//u);
-    }
-  }
-  assert.match(
-    JSON.stringify(requests[0]?.messages[0]),
-    /You are a background memory consolidation agent/u,
-  );
   const toolResults = requests[1]?.messages.filter(({ role }) => role === "tool") ?? [];
-  assert.match(JSON.stringify(toolResults[0]), /0\+1\|user: remember the violet teapot/u);
-  assert.match(JSON.stringify(toolResults[1]), /Permission denied/u);
+  assert.match(JSON.stringify(toolResults.at(-2)), /0\+1\|user: remember the violet teapot/u);
+  assert.match(JSON.stringify(toolResults.at(-1)), /may only write inside/u);
   assert.deepEqual(readNotes(sandbox), { "topic.md": "teapot\n" });
-  assert.equal(loadDreamState(sandbox.chatDir).lastMessageId, 1);
+  assert.equal(loadDreamState(sandbox.chatDir).lastMessageId, 3);
 });
 
 void test("a dream cut off by the output limit or the turn limit changes nothing", async (t) => {
   const write = {
-    calls: [{ name: "write", args: { path: "memory/topic.md", content: "partial" } }],
+    calls: [
+      { name: "write", args: (notes: string) => ({ path: `${notes}/topic.md`, content: "part" }) },
+    ],
   };
   const cases = [
     {
@@ -324,12 +338,11 @@ void test("a dream that lost its lock changes no note and leaves the newer dream
 void test("renaming a note by letter case keeps the note", async (t) => {
   const sandbox = createSandbox(t, { "topic.md": "important\n", "same.md": "same\n" });
 
-  const result = await dreamWith(sandbox, async ({ staging, snapshot }) => {
-    const { deleteTool, writeTool } = createDreamScopedTools(staging, snapshot);
-    await deleteTool.execute("1", { path: "memory/topic.md" });
-    await writeTool.execute("2", { path: "memory/Topic.md", content: "still important\n" });
-    await deleteTool.execute("3", { path: "memory/same.md" });
-    await writeTool.execute("4", { path: "memory/Same.md", content: "same\n" });
+  const result = await dreamWith(sandbox, ({ staging }) => {
+    rmSync(join(staging.memoryDir, "topic.md"));
+    writeFileSync(join(staging.memoryDir, "Topic.md"), "still important\n");
+    rmSync(join(staging.memoryDir, "same.md"));
+    writeFileSync(join(staging.memoryDir, "Same.md"), "same\n");
   });
 
   assert.equal(result.status, "ok");

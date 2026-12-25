@@ -201,6 +201,7 @@ export function formatYpiHelp(): string {
     "  ypi --chat <name>       Open a named chat where you left it, or create it",
     "  ypi dream [--force | --status | --log | --install-schedule | --uninstall-schedule]",
     '  ypi spawn --name <name> "task"          Run a worker (a live pane inside Herdr)',
+    '  ypi spawn --fork-from main "Implement this."  Run a copy of a chat on a short task',
     '  ypi notify [--from <name>] "message"   Leave a message for the main chat',
     "  ypi recall [view | zoom <id> [n] | date <id>]  Read a chat's memory, changing nothing",
     "",

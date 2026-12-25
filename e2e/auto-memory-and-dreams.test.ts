@@ -7,7 +7,6 @@ import {
   readFileSync,
   rmSync,
   statSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -38,10 +37,8 @@ import {
   isDreamDue,
   loadDreamState,
   msUntilNextDream,
-  openReadOnlyOptChatMemory,
   STALE_LOCK_MS,
 } from "../src/dream-store.ts";
-import { createDreamScopedTools, resolveAllowedDreamMutationPath } from "../src/dream-tools.ts";
 import { MEMORY_INDEX_MAX_BYTES, MEMORY_INDEX_MAX_LINES } from "../src/memory-prompts.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -391,109 +388,6 @@ void test("Auto Memory injects only for the main chat, stays prompt-cache stable
   }
 });
 
-void test("Dreamer tools enforce strict staging boundaries, symlink isolation, and read-only OptChat zoom/date across active-memory generations", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "ypi-dream-tools-e2e-"));
-  const memoryHome = join(dir, "optchat");
-  const outsideFile = join(dir, "outside.txt");
-  writeFileSync(outsideFile, "do not touch\n");
-
-  try {
-    const chatDir = seedChat(
-      memoryHome,
-      "main",
-      [
-        { i: 0, kind: "user", text: "first message", date: "2026-12-20T09:00:00.000Z" },
-        { i: 1, kind: "talk", text: "first reply", date: "2026-12-20T09:01:00.000Z" },
-      ],
-      { useActiveMemoryPointer: true, appendTornLine: true },
-    );
-
-    const snapshot = await openReadOnlyOptChatMemory(chatDir);
-    assert.equal(snapshot.messageCount, 2);
-    assert.equal(snapshot.lastMessageId, 1);
-    assert.equal(existsSync(join(chatDir, "lock.sock")), false);
-
-    const stagingRoot = join(dir, "staging-run");
-    const stagingMemory = join(stagingRoot, "memory");
-    const stagingAgents = join(stagingRoot, "AGENTS.md");
-    mkdirSync(stagingMemory, { recursive: true, mode: 0o700 });
-    writeFileSync(stagingAgents, "# main\n\nOriginal instruction.\n");
-    const symlinkEscape = join(stagingMemory, "escape.md");
-    symlinkSync(outsideFile, symlinkEscape);
-
-    const staging = {
-      runId: "testrun1",
-      root: stagingRoot,
-      memoryDir: stagingMemory,
-      agentsMdPath: stagingAgents,
-      baselineMemory: new Map(),
-      baselineAgentsMd: undefined,
-    };
-
-    assert.equal(
-      resolveAllowedDreamMutationPath(staging, outsideFile, { allowAgentsMd: true }),
-      undefined,
-    );
-    assert.equal(
-      resolveAllowedDreamMutationPath(staging, "../outside.txt", { allowAgentsMd: true }),
-      undefined,
-    );
-    assert.equal(
-      resolveAllowedDreamMutationPath(staging, symlinkEscape, { allowAgentsMd: true }),
-      undefined,
-    );
-    assert.equal(
-      resolveAllowedDreamMutationPath(staging, stagingAgents, { allowAgentsMd: false }),
-      undefined,
-    );
-    assert.ok(
-      resolveAllowedDreamMutationPath(staging, stagingAgents, { allowAgentsMd: true }) !==
-        undefined,
-    );
-
-    const tools = createDreamScopedTools(staging, snapshot);
-
-    const zoomOut = await tools.zoomTool.execute("z1", { id: 0, n: 1 });
-    assert.equal(zoomOut.content[0]?.text.includes("first message"), true);
-
-    const dateOut = await tools.dateTool.execute("d1", { id: 1 });
-    assert.equal(dateOut.content[0]?.text.includes("2026"), true);
-
-    await tools.writeTool.execute("w1", {
-      path: join(stagingMemory, "user_prefs.md"),
-      content:
-        "---\nname: Prefs\ndescription: User preferences\ntype: user\n---\n\nPlain dashes.\n",
-    });
-    assert.equal(statSync(join(stagingMemory, "user_prefs.md")).mode % 0o1000, 0o600);
-
-    await tools.editTool.execute("e1", {
-      path: stagingAgents,
-      oldText: "Original instruction.",
-      newText: "Updated instruction.",
-    });
-    assert.ok(readFileSync(stagingAgents, "utf8").includes("Updated instruction."));
-
-    await assert.rejects(
-      () => tools.writeTool.execute("w2", { path: outsideFile, content: "pwned" }),
-      /Permission denied/u,
-    );
-    await assert.rejects(
-      () => tools.writeTool.execute("w3", { path: symlinkEscape, content: "pwned" }),
-      /Permission denied/u,
-    );
-    await assert.rejects(
-      () => tools.deleteTool.execute("del1", { path: stagingAgents }),
-      /Permission denied/u,
-    );
-    assert.equal(readFileSync(outsideFile, "utf8"), "do not touch\n");
-
-    await tools.deleteTool.execute("del2", { path: join(stagingMemory, "user_prefs.md") });
-    assert.equal(existsSync(join(stagingMemory, "user_prefs.md")), false);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 void test("Nightly dream consolidates 7-day window, handles 3-way merges vs conflicts, rolls back on failure, and recovers stale locks", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ypi-dream-lifecycle-e2e-"));
   const memoryHome = join(dir, "optchat");
@@ -522,7 +416,6 @@ void test("Nightly dream consolidates 7-day window, handles 3-way merges vs conf
     const nonMainSkip = await runDream({
       memoryHome,
       chatName: "work",
-      agentDir,
     });
     assert.deepEqual(nonMainSkip, { status: "skipped", reason: "not_main_chat" });
 
@@ -536,7 +429,6 @@ void test("Nightly dream consolidates 7-day window, handles 3-way merges vs conf
     const firstResult = await runDream({
       memoryHome,
       chatName: "main",
-      agentDir,
       checkSchedule: true,
       now: day1Morning,
       execute: (input: DreamExecutionInput) => {
@@ -576,7 +468,6 @@ void test("Nightly dream consolidates 7-day window, handles 3-way merges vs conf
     const sameDaySkip = await runDream({
       memoryHome,
       chatName: "main",
-      agentDir,
       checkSchedule: true,
       now: new Date(2026, 11, 24, 9, 0, 0),
       execute: () => Promise.reject(new Error("should not execute")),
@@ -586,7 +477,6 @@ void test("Nightly dream consolidates 7-day window, handles 3-way merges vs conf
     const nextDayNoNew = await runDream({
       memoryHome,
       chatName: "main",
-      agentDir,
       checkSchedule: true,
       now: new Date(2026, 11, 25, 3, 0, 0),
       execute: () => Promise.reject(new Error("should not execute")),
@@ -601,7 +491,6 @@ void test("Nightly dream consolidates 7-day window, handles 3-way merges vs conf
     const failResult = await runDream({
       memoryHome,
       chatName: "main",
-      agentDir,
       checkSchedule: true,
       now: new Date(2026, 11, 25, 3, 0, 0),
       execute: (input) => {
@@ -618,7 +507,6 @@ void test("Nightly dream consolidates 7-day window, handles 3-way merges vs conf
     const conflictResult = await runDream({
       memoryHome,
       chatName: "main",
-      agentDir,
       checkSchedule: true,
       now: new Date(2026, 11, 25, 3, 10, 0),
       execute: (input) => {
@@ -673,7 +561,6 @@ void test("Nightly dream consolidates 7-day window, handles 3-way merges vs conf
       const busySkip = await runDream({
         memoryHome,
         chatName: "main",
-        agentDir,
         force: true,
         execute: () => Promise.reject(new Error("should not execute while locked")),
       });
@@ -694,7 +581,6 @@ void test("Nightly dream consolidates 7-day window, handles 3-way merges vs conf
     const recovered = await runDream({
       memoryHome,
       chatName: "main",
-      agentDir,
       force: true,
       now: new Date(2026, 11, 26, 3, 0, 0),
       execute: () =>

@@ -1,25 +1,16 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Api, Model } from "@earendil-works/pi-ai";
-import {
-  createAgentSession,
-  DefaultResourceLoader,
-  ModelRegistry,
-  SessionManager,
-  SettingsManager,
-} from "@earendil-works/pi-coding-agent";
 import { isMainChat, readMemoryIndex } from "./auto-memory.ts";
 import {
   chatPath,
   loadOptChatConfig,
-  resolveAgentDir,
   resolveMemoryHome,
   type ResolvedDreamConfig,
 } from "./config.ts";
+import { runForkHeadless } from "./crew.ts";
 import {
   acquireDreamLock,
   applyDreamStaging,
@@ -45,7 +36,7 @@ import {
   type DreamState,
   type ReadOnlyOptChatSnapshot,
 } from "./dream-store.ts";
-import { createDreamTools } from "./dream-tools.ts";
+import { hasForkPoint } from "./fork.ts";
 import {
   MAIN_CHAT,
   buildDreamPrompt,
@@ -64,8 +55,6 @@ export interface DreamExecutionInput {
   readonly prompt: string;
   readonly dreamConfig: ResolvedDreamConfig;
   readonly chatDir: string;
-  readonly agentDir: string;
-  readonly packageRoot: string;
 }
 
 interface DreamExecutionOutput {
@@ -82,8 +71,6 @@ interface RunDreamOptions {
   readonly force?: boolean;
   readonly checkSchedule?: boolean;
   readonly now?: Date;
-  readonly agentDir?: string;
-  readonly packageRoot?: string;
   readonly dreamConfig?: ResolvedDreamConfig;
   readonly execute?: DreamExecutor;
   readonly env?: NodeJS.ProcessEnv;
@@ -104,6 +91,7 @@ type DreamResult =
         | "disabled"
         | "not_main_chat"
         | "chat_missing"
+        | "nothing_to_fork"
         | "already_dreamed_today"
         | "no_messages"
         | "no_new_messages"
@@ -116,10 +104,6 @@ type DreamResult =
       readonly error: string;
       readonly state: DreamState;
     };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -138,223 +122,39 @@ function dreamConfigWithoutOptChat(): ResolvedDreamConfig {
   };
 }
 
-function readSubagentModel(
-  chatDir: string,
-):
-  | { readonly provider: string; readonly model: string; readonly thinking?: ThinkingLevel }
-  | undefined {
-  const file = join(chatDir, "config.json");
-  if (!existsSync(file)) return undefined;
-  try {
-    const raw: unknown = JSON.parse(readFileSync(file, "utf8"));
-    if (!isRecord(raw) || !isRecord(raw["subagent"])) return undefined;
-    const subagent = raw["subagent"];
-    const provider = subagent["provider"];
-    const model = subagent["model"];
-    const thinking = subagent["thinking"];
-    if (typeof provider !== "string" || typeof model !== "string") return undefined;
-    const validThinking =
-      thinking === "off" ||
-      thinking === "minimal" ||
-      thinking === "low" ||
-      thinking === "medium" ||
-      thinking === "high" ||
-      thinking === "xhigh" ||
-      thinking === "max"
-        ? thinking
-        : undefined;
-    return {
-      provider,
-      model,
-      ...(validThinking !== undefined ? { thinking: validThinking } : {}),
-    };
-  } catch {
-    return undefined;
-  }
-}
+const DREAM_TOOLS = ["read", "write", "edit", "find", "ls", "grep", "Grep", "zoom", "date"];
 
-function isUsableModel(
-  registry: ModelRegistry,
-  provider: string,
-  id: string,
-): Model<Api> | undefined {
-  const candidate = registry
-    .getAll()
-    .find((model) => model.provider === provider && model.id === id);
-  if (candidate === undefined) return undefined;
-  return candidate.provider === "tier" || registry.hasConfiguredAuth(candidate)
-    ? candidate
-    : undefined;
-}
-
-function resolveDreamModel(
-  registry: ModelRegistry,
-  chatDir: string,
-  dreamConfig: ResolvedDreamConfig,
-): { readonly model: Model<Api>; readonly thinking: ThinkingLevel } {
-  const thinking = dreamConfig.thinking ?? "medium";
-
-  if (dreamConfig.provider !== undefined && dreamConfig.model !== undefined) {
-    const explicit = isUsableModel(registry, dreamConfig.provider, dreamConfig.model);
-    if (explicit !== undefined) return { model: explicit, thinking };
-  }
-
-  const tierDefault = isUsableModel(registry, "tier", "default");
-  if (tierDefault !== undefined) return { model: tierDefault, thinking };
-
-  const subagent = readSubagentModel(chatDir);
-  if (subagent !== undefined) {
-    const candidate = isUsableModel(registry, subagent.provider, subagent.model);
-    if (candidate !== undefined) {
-      return {
-        model: candidate,
-        thinking: dreamConfig.thinking ?? subagent.thinking ?? "medium",
-      };
-    }
-  }
-
-  const preferredFallbacks: readonly (readonly [string, string])[] = [
-    ["openai-codex", "gpt-6.2-sol"],
-    ["anthropic", "claude-sonnet-5-5"],
-    ["anthropic", "claude-opus-5-5"],
-    ["google-vertex", "gemini-4-neon"],
-  ];
-  for (const [provider, id] of preferredFallbacks) {
-    const candidate = isUsableModel(registry, provider, id);
-    if (candidate !== undefined) return { model: candidate, thinking };
-  }
-
-  const firstAvailable = registry.getAvailable()[0];
-  if (firstAvailable !== undefined) return { model: firstAvailable, thinking };
-
-  throw new Error("No available model with configured auth for nightly dream.");
-}
-
-function isAllowedDreamExtensionPath(resolvedPath: string): boolean {
-  const lower = resolvedPath.toLowerCase();
-  if (lower.includes("optchat")) return false;
-  if (lower.includes("pi-tiers")) return true;
-  if (lower.includes("anthropic-auth")) return true;
-  return false;
-}
-
-const DREAM_SYSTEM_PROMPT = `You are a background memory consolidation agent running an isolated nightly dream.
-Follow the 5-phase dream workflow in the user prompt carefully and concisely.
+const DREAM_INSTRUCTIONS = `This message is the scheduled nightly dream, not something the user typed. For it, you are a background memory consolidation agent.
+Follow the 5-phase dream workflow below carefully and concisely.
 Never speculate about files or symbols you have not verified.
-Keep all writes strictly inside the memory directory and AGENTS.md paths provided in the prompt.
+Keep all writes strictly inside the memory directory and AGENTS.md paths provided below. They are staging copies, not the live files named earlier.
 When finished, return a brief plain-text summary of what changed (or "Nothing to update.").`;
 
-async function executeDreamSession(input: DreamExecutionInput): Promise<DreamExecutionOutput> {
-  const settingsManager = SettingsManager.inMemory({
-    ...SettingsManager.create(input.staging.root, input.agentDir).getSettings(),
-    cacheWarming: "off",
-  });
-
-  const bundledPiTiers = resolve(input.packageRoot, "node_modules/pi-tiers/src/index.ts");
-  const additionalExtensionPaths = existsSync(bundledPiTiers) ? [bundledPiTiers] : [];
-
-  const loader = new DefaultResourceLoader({
-    cwd: input.staging.root,
-    agentDir: input.agentDir,
-    settingsManager,
-    noSkills: true,
-    noPromptTemplates: true,
-    noThemes: true,
-    noContextFiles: true,
-    systemPrompt: DREAM_SYSTEM_PROMPT,
-    additionalExtensionPaths,
-    extensionsOverride: (base) => {
-      const seen = new Set<string>();
-      const filtered = base.extensions.filter((ext) => {
-        if (!isAllowedDreamExtensionPath(ext.resolvedPath)) return false;
-        const key = ext.resolvedPath.toLowerCase().includes("pi-tiers")
-          ? "pi-tiers"
-          : ext.resolvedPath;
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      });
-      return { ...base, extensions: filtered };
+async function executeDreamFork(input: DreamExecutionInput): Promise<DreamExecutionOutput> {
+  const { chatDir, dreamConfig, staging } = input;
+  const { provider, model, thinking, maxTurns, timeoutMs } = dreamConfig;
+  const answer = await runForkHeadless(
+    {
+      chatDir,
+      name: "dream",
+      task: `${DREAM_INSTRUCTIONS}\n\n${input.prompt}`,
+      model: provider === undefined || model === undefined ? undefined : `${provider}/${model}`,
+      thinking,
+      allowTools: DREAM_TOOLS,
+      writeRoot: staging.root,
+      maxTurns,
+      env: { PI_CODING_AGENT_SESSION_DIR: join(staging.root, "sessions") },
     },
-  });
-  await loader.reload();
-
-  const customTools = createDreamTools(input.staging, input.snapshot);
-  const { session } = await createAgentSession({
-    cwd: input.staging.root,
-    agentDir: input.agentDir,
-    resourceLoader: loader,
-    settingsManager,
-    sessionManager: SessionManager.inMemory(),
-    customTools,
-    tools: customTools.map((tool) => tool.name),
-  });
-
-  let turns = 0;
-  let timedOut = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-
-  try {
-    await session.bindExtensions({});
-    const registry = new ModelRegistry(session.modelRuntime);
-    const { model, thinking } = resolveDreamModel(registry, input.chatDir, input.dreamConfig);
-    await session.setModel(model);
-    session.setThinkingLevel(thinking);
-    const modelLabel = `${model.provider}/${model.id} (${session.thinkingLevel})`;
-
-    const unsubscribe = session.subscribe((event) => {
-      if (event.type !== "turn_start") return;
-      turns += 1;
-      if (turns > input.dreamConfig.maxTurns) void session.abort();
-    });
-
-    timer = setTimeout(() => {
-      timedOut = true;
-      void session.abort();
-    }, input.dreamConfig.timeoutMs);
-    timer.unref();
-
-    const userPrompt = `${input.snapshot.viewText}\n\n${input.prompt}`;
-    try {
-      await session.prompt(userPrompt);
-    } finally {
-      unsubscribe();
-      clearTimeout(timer);
-    }
-
-    if (timedOut) {
-      throw new Error(`Dream timed out after ${input.dreamConfig.timeoutMs}ms.`);
-    }
-    if (turns > input.dreamConfig.maxTurns) {
-      throw new Error(`Dream exceeded max turns (${input.dreamConfig.maxTurns}).`);
-    }
-
-    const answer = session.messages.findLast((message) => message.role === "assistant");
-    if (answer?.stopReason !== "stop") {
-      const reason = answer?.errorMessage ?? "the model stopped early";
-      throw new Error(`Dream did not finish its answer: ${reason}`);
-    }
-
-    const rawText = session.getLastAssistantText()?.trim() ?? "";
-    const summary = rawText.length > 0 ? rawText : "Nothing to update.";
-    return {
-      summary,
-      turns,
-      model: modelLabel,
-    };
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-    try {
-      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-    } catch {
-      void 0;
-    }
-    try {
-      session.dispose();
-    } catch {
-      void 0;
-    }
+    timeoutMs,
+  );
+  const { turns } = answer.usage;
+  if (answer.timedOut) throw new Error(`Dream timed out after ${timeoutMs}ms.`);
+  if (turns > maxTurns) throw new Error(`Dream exceeded max turns (${maxTurns}).`);
+  if (!answer.finished) {
+    const reason = answer.problem ?? "the model stopped early";
+    throw new Error(`Dream did not finish its answer: ${reason}`);
   }
+  return { summary: answer.text || "Nothing to update.", turns, model: answer.usage.model };
 }
 
 function computeReviewStartMessageId(
@@ -386,8 +186,6 @@ function computeReviewStartMessageId(
 interface ResolvedDreamContext {
   readonly chatName: string;
   readonly chatDir: string;
-  readonly agentDir: string;
-  readonly packageRoot: string;
   readonly dreamConfig: ResolvedDreamConfig;
   readonly now: Date;
   readonly force: boolean;
@@ -397,14 +195,11 @@ interface ResolvedDreamContext {
 function resolveDreamContext(options: RunDreamOptions): ResolvedDreamContext {
   const env = options.env ?? process.env;
   const loadedConfig = loadOptChatConfig(process.cwd(), undefined, env);
-  const agentDir = options.agentDir ?? resolveAgentDir(env);
   const memoryHome = resolve(options.memoryHome ?? resolveMemoryHome(env));
   const chatName = options.chatName ?? MAIN_CHAT;
   return {
     chatName,
     chatDir: chatPath(memoryHome, chatName),
-    agentDir,
-    packageRoot: options.packageRoot ?? resolve(import.meta.dirname, ".."),
     dreamConfig: options.dreamConfig ?? loadedConfig?.dream ?? dreamConfigWithoutOptChat(),
     now: options.now ?? new Date(),
     force: options.force === true,
@@ -522,6 +317,9 @@ export async function runDream(options: RunDreamOptions = {}): Promise<DreamResu
   if (!existsSync(ctx.chatDir)) {
     return { status: "skipped", reason: "chat_missing" };
   }
+  if (options.execute === undefined && !hasForkPoint(ctx.chatDir)) {
+    return { status: "skipped", reason: "nothing_to_fork" };
+  }
 
   const runId = randomUUID().slice(0, 8);
   const lock = acquireDreamLock(ctx.chatDir, runId, ctx.now);
@@ -569,15 +367,13 @@ export async function runDream(options: RunDreamOptions = {}): Promise<DreamResu
       today: formatLocalDate(ctx.now),
     });
 
-    const executor = options.execute ?? executeDreamSession;
+    const executor = options.execute ?? executeDreamFork;
     const output = await executor({
       staging,
       snapshot,
       prompt,
       dreamConfig: ctx.dreamConfig,
       chatDir: ctx.chatDir,
-      agentDir: ctx.agentDir,
-      packageRoot: ctx.packageRoot,
     });
 
     return commitDreamSuccess({
@@ -788,7 +584,6 @@ export async function runDreamCli(
   }
 
   const config = loadOptChatConfig(process.cwd(), undefined, env);
-  const agentDir = resolveAgentDir(env);
   const memoryHome = resolveMemoryHome(env);
   const dreamConfig = config?.dream ?? dreamConfigWithoutOptChat();
   const chatDir = chatPath(memoryHome, MAIN_CHAT);
@@ -823,7 +618,6 @@ export async function runDreamCli(
     chatName: MAIN_CHAT,
     force,
     checkSchedule: !force,
-    agentDir,
     dreamConfig,
     env,
   });

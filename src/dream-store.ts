@@ -668,7 +668,12 @@ function collectMemoryEntries(
 
 export function applyDreamStaging(chatDir: string, staging: DreamStaging): DreamMergeResult {
   const liveMemoryDir = ensureMemoryDir(chatDir);
-  const stagedMemory = snapshotDirectory(staging.memoryDir);
+  const stagedMemory = new Map(
+    [...snapshotDirectory(staging.memoryDir)].filter(
+      ([path, { content }]) =>
+        content.length > 0 || staging.baselineMemory.get(path)?.content.length === 0,
+    ),
+  );
   const stagedAgentsMd = readSnapshot(staging.agentsMdPath);
   if (!ownsDreamLock(chatDir, staging.runId)) {
     throw new Error("Dream lost its lock before merging; nothing was changed.");

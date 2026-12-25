@@ -1,4 +1,5 @@
 import { createInbox } from "./inbox.ts";
+import { FORK_ENV, keepForkPoint, startFork } from "./fork.ts";
 import { constants, cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type {
@@ -178,6 +179,9 @@ function createDreamScheduler(memoryHome: string, dreamConfig: ResolvedDreamConf
 }
 
 export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
+  const fork = process.env[FORK_ENV];
+  if (fork !== undefined) return startFork(pi, fork);
+
   const config = loadOptChatConfig();
   if (config === undefined) return;
 
@@ -247,6 +251,9 @@ export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
     transientCustomTypes,
   };
   await Promise.resolve(callExport(optchatRaw, "default", optchatUrl, [pi, capabilities]));
+  keepForkPoint(pi, () =>
+    optchatActive && openChat !== undefined ? chatPath(config.memoryHome, openChat) : undefined,
+  );
 
   const mainDir = chatPath(config.memoryHome, MAIN_CHAT);
 

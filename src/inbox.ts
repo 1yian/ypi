@@ -17,6 +17,7 @@ import { TASKS_BACKGROUND_FOREGROUND_EVENT } from "./async-bash-ui.ts";
 import { OPTCHAT_COMPACTING_EVENT, parseCompactingEvent } from "./activity.ts";
 import { MAIN_CHAT } from "./memory-prompts.ts";
 import { chatPath, resolveMemoryHome } from "./config.ts";
+import { IN_FORK_ENV } from "./fork.ts";
 
 const INBOX_MESSAGE_TYPE = "ypi-inbox";
 const NOTE_SUFFIX = ".md";
@@ -42,6 +43,10 @@ export function runNotifyCli(argv: readonly string[], env: NodeJS.ProcessEnv = p
   if (argv.includes("--help") || argv.includes("-h")) {
     process.stdout.write(`${NOTIFY_HELP}\n`);
     return 0;
+  }
+  if (env[IN_FORK_ENV] !== undefined) {
+    process.stderr.write("A fork reports through its final answer, not ypi notify.\n");
+    return 1;
   }
   const fromUser = argv[0] === "--from-user";
   const named = fromUser || argv[0] === "--from";

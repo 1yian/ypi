@@ -20,6 +20,8 @@ import { parseArgs } from "node:util";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
 import { customSessionDir } from "./chats.ts";
+import { ChatNameSchema, chatPath, resolveMemoryHome } from "./config.ts";
+import { FORK_ENV, forkTask, IN_FORK_ENV, readForkPoint, type Fork } from "./fork.ts";
 
 const CREW_TAB = "crew";
 const CELL_ASPECT = 2.2;
@@ -32,8 +34,17 @@ const SPAWN_HELP = [
   "ypi spawn - Run a ypi worker and wait for its answer",
   "",
   "Usage:",
-  '  ypi spawn --name <name> [--cwd <dir>] [--model <model>] "task"',
+  '  ypi spawn --name <name> [--cwd <dir>] [--model <model>] [--thinking <level>] "task"',
   "  cat task.md | ypi spawn --name <name>",
+  '  ypi spawn --fork-from <chat> "Implement this."',
+  "",
+  "--fork-from <chat> starts the worker with a copy of that chat's conversation, system",
+  "prompt, tools, model, and thinking level, so it reuses the chat's prompt cache. It works",
+  "while the chat is open and busy, and never writes to it. The worker already has the whole",
+  'conversation, so keep the task short, like "Implement this." A fork cannot fork again.',
+  "",
+  "  --allow-tools <a,b>   With --fork-from, refuse every other tool",
+  "  --usage <file>        Write the worker's turns, tokens, and cost to this JSON file",
   "",
   "Inside Herdr the worker runs live in a pane of the crew tab, where you can watch it or",
   "type to it. The pane closes when the worker finishes. Elsewhere it runs without a screen.",
@@ -53,9 +64,20 @@ const LayoutSchema = reply(z.object({ layout: PlacedPanesSchema }));
 const TabCreatedSchema = reply(z.object({ root_pane: PaneRef }));
 const PaneCreatedSchema = reply(z.object({ pane: PaneRef }));
 const BlockSchema = z.object({ type: z.string(), text: z.string().optional() });
+const UsageSchema = z.object({
+  input: z.number(),
+  output: z.number(),
+  cacheRead: z.number(),
+  cacheWrite: z.number(),
+  cost: z.object({ total: z.number() }),
+});
 const AnswerSchema = z.object({
   role: z.literal("assistant"),
   content: z.array(BlockSchema),
+  provider: z.string().optional(),
+  model: z.string().optional(),
+  thinkingLevel: z.string().optional(),
+  usage: UsageSchema.optional(),
   stopReason: z.string().optional(),
   errorMessage: z.string().optional(),
 });
@@ -65,8 +87,10 @@ interface Job {
   readonly name: string;
   readonly cwd: string;
   readonly model: string | undefined;
+  readonly thinking: string | undefined;
   readonly task: string;
   readonly sessionId: string;
+  readonly env: Readonly<Record<string, string>>;
 }
 
 const quote = (value: string): string => `'${value.replaceAll("'", `'\\''`)}'`;
@@ -124,40 +148,69 @@ function openPane(workspace: string, cwd: string): string {
 
 function workerArgs(job: Job): string[] {
   const model = job.model === undefined ? [] : ["--model", job.model];
-  return ["--session-id", job.sessionId, "--name", job.name, ...model, "--"];
+  const thinking = job.thinking === undefined ? [] : ["--thinking", job.thinking];
+  return ["--session-id", job.sessionId, "--name", job.name, ...model, ...thinking, "--"];
 }
 
 function sessionFile(job: Job): string | undefined {
-  return SessionManager.findById(job.cwd, job.sessionId, customSessionDir(job.cwd, process.env));
+  const sessions = customSessionDir(job.cwd, { ...process.env, ...job.env });
+  return SessionManager.findById(job.cwd, job.sessionId, sessions);
+}
+
+interface Usage {
+  turns: number;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  cost: number;
+  model: string;
 }
 
 interface Answer {
   readonly text: string;
   readonly problem: string | undefined;
+  readonly finished: boolean;
+  readonly usage: Usage;
+}
+
+function readReplies(path: string) {
+  return readFileSync(path, "utf8")
+    .split("\n")
+    .flatMap((line) => {
+      try {
+        const parsed = SessionLineSchema.safeParse(JSON.parse(line));
+        return parsed.success ? [parsed.data.message] : [];
+      } catch {
+        return [];
+      }
+    });
 }
 
 function readAnswer(job: Job): Answer {
+  const usage = { turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, model: "" };
   const path = sessionFile(job);
-  if (path === undefined) return { text: "", problem: "it never started" };
-  const lines = readFileSync(path, "utf8").trimEnd().split("\n");
-  for (const line of lines.toReversed()) {
-    let raw: unknown;
-    try {
-      raw = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    const parsed = SessionLineSchema.safeParse(raw);
-    if (!parsed.success) continue;
-    const { content, stopReason, errorMessage } = parsed.data.message;
-    const text = content
-      .flatMap((block) => (block.type === "text" ? [block.text ?? ""] : []))
-      .join("\n")
-      .trim();
-    const broken = stopReason === "aborted" || stopReason === "error";
-    return { text, problem: broken ? (errorMessage ?? stopReason) : undefined };
+  if (path === undefined) return { text: "", problem: "it never started", finished: false, usage };
+  const replies = readReplies(path);
+  for (const answered of replies) {
+    usage.turns += 1;
+    usage.input += answered.usage?.input ?? 0;
+    usage.output += answered.usage?.output ?? 0;
+    usage.cacheRead += answered.usage?.cacheRead ?? 0;
+    usage.cacheWrite += answered.usage?.cacheWrite ?? 0;
+    usage.cost += answered.usage?.cost.total ?? 0;
+    usage.model = `${answered.provider}/${answered.model} (${answered.thinkingLevel ?? "off"})`;
   }
-  return { text: "", problem: "it never answered" };
+  const last = replies.at(-1);
+  if (last === undefined) return { text: "", problem: "it never answered", finished: false, usage };
+  const { content, stopReason, errorMessage } = last;
+  const text = content
+    .flatMap((block) => (block.type === "text" ? [block.text ?? ""] : []))
+    .join("\n")
+    .trim();
+  const broken = stopReason === "aborted" || stopReason === "error";
+  const problem = broken ? (errorMessage ?? stopReason) : undefined;
+  return { text, problem, finished: stopReason === "stop", usage };
 }
 
 function paneIsOpen(pane: string): boolean {
@@ -180,9 +233,11 @@ async function waitForExit(dir: string, pane: string): Promise<number> {
 
 function workerScript(job: Job, dir: string): string {
   const bin = resolve(import.meta.dirname, "bin.ts");
-  const command = [process.execPath, bin, "--auto-exit", ...workerArgs(job)]
-    .map((part) => quote(part))
-    .join(" ");
+  const env = Object.entries(job.env).map(([key, value]) => `${key}=${quote(value)}`);
+  const args = [process.execPath, bin, "--auto-exit", ...workerArgs(job)].map((part) =>
+    quote(part),
+  );
+  const command = [...env, ...args].join(" ");
   const partial = quote(join(dir, "exit.tmp"));
   const finish = (code: string): string =>
     `printf %s ${code} > ${partial}; mv ${partial} ${quote(join(dir, "exit"))}`;
@@ -209,46 +264,137 @@ async function runInHerdr(job: Job, workspace: string): Promise<number> {
   }
 }
 
-function runHeadless(job: Job): number {
+function runHeadless(job: Job, timeout?: number) {
   const bin = resolve(import.meta.dirname, "bin.ts");
   const result = spawnSync(process.execPath, [bin, "-p", ...workerArgs(job), job.task], {
     cwd: job.cwd,
+    env: { ...process.env, ...job.env },
     stdio: ["ignore", "ignore", "inherit"],
+    ...(timeout === undefined ? {} : { timeout }),
   });
-  return result.status ?? 1;
+  const timedOut =
+    result.error !== undefined && "code" in result.error && result.error.code === "ETIMEDOUT";
+  return { code: result.status ?? 1, timedOut };
 }
 
-export async function runSpawnCli(argv: readonly string[]): Promise<number> {
-  const { values, positionals } = parseArgs({
+export interface ForkRequest extends Pick<
+  Fork,
+  "chatDir" | "allowTools" | "writeRoot" | "maxTurns"
+> {
+  readonly name: string;
+  readonly task: string;
+  readonly cwd?: string | undefined;
+  readonly model?: string | undefined;
+  readonly thinking?: string | undefined;
+  readonly env?: Readonly<Record<string, string>>;
+}
+
+async function withForkJob<T>(request: ForkRequest, run: (job: Job) => Promise<T> | T): Promise<T> {
+  if (process.env[IN_FORK_ENV] !== undefined) throw new Error("A fork cannot fork again.");
+  const { chatDir, allowTools, writeRoot, maxTurns } = request;
+  const point = readForkPoint(chatDir);
+  const dir = mkdtempSync(join(tmpdir(), "ypi-fork-"));
+  try {
+    const file = join(dir, "fork.json");
+    const fork: Fork = { ...point, chatDir, allowTools, writeRoot, maxTurns };
+    writeFileSync(file, JSON.stringify(fork), { mode: 0o600 });
+    return await run({
+      name: request.name,
+      cwd: realpathSync(request.cwd ?? point.cwd),
+      model: request.model ?? `${point.provider}/${point.model}`,
+      thinking: request.thinking ?? point.thinking,
+      task: forkTask(request.task),
+      sessionId: randomUUID(),
+      env: { ...request.env, [FORK_ENV]: file },
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+export function runForkHeadless(request: ForkRequest, timeoutMs: number) {
+  return withForkJob(request, (job) => {
+    const { timedOut } = runHeadless(job, timeoutMs);
+    return { ...readAnswer(job), timedOut };
+  });
+}
+
+function parseSpawnArgs(argv: readonly string[]) {
+  return parseArgs({
     args: [...argv],
     allowPositionals: true,
     options: {
       name: { type: "string" },
-      cwd: { type: "string", default: process.cwd() },
+      cwd: { type: "string" },
       model: { type: "string" },
+      thinking: { type: "string" },
+      "fork-from": { type: "string" },
+      "allow-tools": { type: "string" },
+      usage: { type: "string" },
       help: { type: "boolean", short: "h", default: false },
     },
   });
+}
+
+type SpawnValues = ReturnType<typeof parseSpawnArgs>["values"];
+
+async function runJob(job: Job) {
+  const workspace =
+    process.env["HERDR_ENV"] === "1" ? process.env["HERDR_WORKSPACE_ID"] : undefined;
+  const code = workspace === undefined ? runHeadless(job).code : await runInHerdr(job, workspace);
+  return { job, code, answer: readAnswer(job) };
+}
+
+function spawnWorker(values: SpawnValues, name: string, task: string) {
+  const forkFrom = values["fork-from"];
+  if (forkFrom === undefined) {
+    return runJob({
+      name,
+      cwd: realpathSync(values.cwd ?? process.cwd()),
+      model: values.model,
+      thinking: values.thinking,
+      task,
+      sessionId: randomUUID(),
+      env: {},
+    });
+  }
+  return withForkJob(
+    {
+      chatDir: chatPath(resolveMemoryHome(), ChatNameSchema.parse(forkFrom)),
+      name,
+      task,
+      cwd: values.cwd,
+      model: values.model,
+      thinking: values.thinking,
+      allowTools: values["allow-tools"]?.split(",").map((tool) => tool.trim()),
+    },
+    runJob,
+  );
+}
+
+export async function runSpawnCli(argv: readonly string[]): Promise<number> {
+  const { values, positionals } = parseSpawnArgs(argv);
   if (values.help) {
     process.stdout.write(`${SPAWN_HELP}\n`);
     return 0;
   }
   const task = (positionals.length > 0 ? positionals.join(" ") : readFileSync(0, "utf8")).trim();
-  if (values.name === undefined || task.length === 0) {
+  const forking = values["fork-from"] !== undefined;
+  const name = values.name ?? (forking ? "fork" : undefined);
+  const orphaned = !forking && values["allow-tools"] !== undefined;
+  if (name === undefined || task.length === 0 || orphaned) {
     process.stderr.write(`${SPAWN_HELP}\n`);
     return 2;
   }
-  const job: Job = {
-    name: values.name,
-    cwd: realpathSync(values.cwd),
-    model: values.model,
-    task,
-    sessionId: randomUUID(),
-  };
-  const workspace =
-    process.env["HERDR_ENV"] === "1" ? process.env["HERDR_WORKSPACE_ID"] : undefined;
-  const code = workspace === undefined ? runHeadless(job) : await runInHerdr(job, workspace);
-  const answer = readAnswer(job);
+  let outcome: Awaited<ReturnType<typeof spawnWorker>>;
+  try {
+    outcome = await spawnWorker(values, name, task);
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    return 1;
+  }
+  const { job, code, answer } = outcome;
+  if (values.usage !== undefined) writeFileSync(values.usage, JSON.stringify(answer.usage));
   if (answer.text.length > 0) process.stdout.write(`\n${answer.text}\n`);
   const problem = answer.problem ?? (code === 0 ? undefined : `exit ${code}`);
   if (problem === undefined) return 0;

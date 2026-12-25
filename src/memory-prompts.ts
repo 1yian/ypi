@@ -213,7 +213,7 @@ Standing instructions file: \`${params.agentsMdPath}\`
 Previous dream completed at: \`${params.lastDreamAt}\` (last message id: \`${params.lastMessageId}\`)
 OptChat messages to review: message \`${params.reviewStartMessageId}\` through \`${params.currentMessageCount - 1}\` (\`${params.currentMessageCount}\` total messages)
 
-Your file-mutation tools (\`write\`, \`edit\`, \`delete_file\`) are strictly scoped to \`${params.memoryDir}\` and \`${params.agentsMdPath}\` (\`delete_file\` is restricted to files inside \`${params.memoryDir}\`). All other paths on disk and all OptChat history (\`zoom\`, \`date\`) are read-only.
+Your file-mutation tools (\`write\`, \`edit\`) are strictly scoped to \`${params.memoryDir}\` and \`${params.agentsMdPath}\`. To delete a memory file, write it with empty content. All other paths on disk and all OptChat history (\`zoom\`, \`date\`) are read-only, and every other tool is refused except \`read\` and file search.
 
 ---
 
@@ -227,7 +227,7 @@ Your file-mutation tools (\`write\`, \`edit\`, \`delete_file\`) are strictly sco
 ## Phase 2 - Gather recent signal
 
 Look for new information worth persisting since the last dream. Sources in rough priority order:
-1. The OptChat \`<chat>\` view provided with this prompt - scan the lines covering messages since \`${params.lastDreamAt}\` (from message id \`${params.reviewStartMessageId}\` onward).
+1. The conversation above, starting with its OptChat \`<chat>\` view - scan the lines covering messages since \`${params.lastDreamAt}\` (from message id \`${params.reviewStartMessageId}\` onward).
 2. Use \`zoom\` and \`date\` to inspect specific summaries or messages where the summary hints at:
    - User corrections or explicit preferences ("don't do X", "always do Y", "remember that...")
    - Validated non-obvious choices that worked well
