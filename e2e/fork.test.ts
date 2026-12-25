@@ -400,6 +400,7 @@ void test("the nightly dream runs as a fork of main and lands its notes", async 
   );
   assert.match(lastSaid(first), /scheduled nightly dream[^]*Phase 5/u);
   assert.equal(first.model, "usual");
+  assert.match(JSON.stringify(first.messages.at(-1)), /"effort":"low"/u);
   const last = lab.requests.at(-1);
   assert.ok(last !== undefined);
   assert.match(toolResults(last), /may only write inside/u);

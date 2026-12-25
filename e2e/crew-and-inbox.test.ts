@@ -115,7 +115,8 @@ void test("a task or note piped in after the command starts is still read", asyn
     const late = await pipeLate(["spawn", "--name", "slow"], "written late");
     assert.equal(late.status, 0);
     assert.equal(late.stdout.trim(), "answer to: written late");
-    assert.equal((await pipeLate(["notify"], "a late note")).status, 0);
+    const noted = await pipeLate(["notify"], "a late note");
+    assert.equal(noted.status, 0);
   } finally {
     cleanUp();
   }
