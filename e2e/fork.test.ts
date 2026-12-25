@@ -377,13 +377,14 @@ void test("the nightly dream runs as a fork of main and lands its notes", async 
       { name: "write", args: { path: join(lab.chatDir, "memory", "direct.md"), content: "no" } },
       { name: "write", args: { path: `${notes}/teapot.md`, content: "violet\n" } },
       { name: "write", args: { path: `${notes}/old.md`, content: "" } },
-      { name: "bash", args: { command: "touch escaped" } },
+      { name: "bash", args: { command: "cat meeting-notes.txt" } },
     ];
     step += 1;
     return calls[step - 1] ?? "Noted the teapot.";
   });
   await lab.say("remember the violet teapot");
   writeFileSync(join(lab.chatDir, "memory", "old.md"), "stale\n");
+  writeFileSync(join(lab.dir, "meeting-notes.txt"), "launch moved to friday\n");
 
   const dream = await lab.ypi("dream", "--force");
 
@@ -404,7 +405,8 @@ void test("the nightly dream runs as a fork of main and lands its notes", async 
   const last = lab.requests.at(-1);
   assert.ok(last !== undefined);
   assert.match(toolResults(last), /may only write inside/u);
-  assert.match(toolResults(last), /may only use these tools/u);
+  assert.match(toolResults(last), /launch moved to friday/u);
+  assert.match(lastSaid(first), /Do not change, send, post, buy or delete anything/u);
   assert.deepEqual(readdirSync(join(lab.chatDir, "memory")), ["teapot.md"]);
   assert.equal(readFileSync(join(lab.chatDir, "memory", "teapot.md"), "utf8"), "violet\n");
 });

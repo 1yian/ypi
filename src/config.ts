@@ -8,8 +8,8 @@ const DEFAULT_COMPACTOR_PROVIDER = "tier";
 const DEFAULT_COMPACTOR_MODEL = "compact";
 const DEFAULT_DREAM_HOUR = 3;
 const DEFAULT_DREAM_MINUTE = 0;
-const DEFAULT_DREAM_MAX_TURNS = 25;
-const DEFAULT_DREAM_TIMEOUT_MS = 600_000;
+export const DEFAULT_DREAM_MAX_TURNS = 100;
+export const DEFAULT_DREAM_TIMEOUT_MS = 1_800_000;
 
 export const ChatNameSchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/u);
 const ThinkingLevelSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);

@@ -213,7 +213,7 @@ Standing instructions file: \`${params.agentsMdPath}\`
 Previous dream completed at: \`${params.lastDreamAt}\` (last message id: \`${params.lastMessageId}\`)
 OptChat messages to review: message \`${params.reviewStartMessageId}\` through \`${params.currentMessageCount - 1}\` (\`${params.currentMessageCount}\` total messages)
 
-Your file-mutation tools (\`write\`, \`edit\`) are strictly scoped to \`${params.memoryDir}\` and \`${params.agentsMdPath}\`. To delete a memory file, write it with empty content. All other paths on disk and all OptChat history (\`zoom\`, \`date\`) are read-only, and every other tool is refused except \`read\` and file search.
+Your file-mutation tools (\`write\`, \`edit\`) are strictly scoped to \`${params.memoryDir}\` and \`${params.agentsMdPath}\`. To delete a memory file, write it with empty content. You may use every other tool, including \`bash\`, only to read: change nothing outside those two paths.
 
 ---
 

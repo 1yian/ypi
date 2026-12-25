@@ -6,6 +6,8 @@ import { dirname, join, resolve } from "node:path";
 import { isMainChat, readMemoryIndex } from "./auto-memory.ts";
 import {
   chatPath,
+  DEFAULT_DREAM_MAX_TURNS,
+  DEFAULT_DREAM_TIMEOUT_MS,
   loadOptChatConfig,
   resolveMemoryHome,
   type ResolvedDreamConfig,
@@ -119,18 +121,17 @@ function dreamConfigWithoutOptChat(): ResolvedDreamConfig {
     thinking: undefined,
     hour: DEFAULT_DREAM_HOUR,
     minute: DEFAULT_DREAM_MINUTE,
-    maxTurns: 25,
-    timeoutMs: 600_000,
+    maxTurns: DEFAULT_DREAM_MAX_TURNS,
+    timeoutMs: DEFAULT_DREAM_TIMEOUT_MS,
   };
 }
 
 const DREAM_THINKING = "low";
 
-const DREAM_TOOLS = ["read", "write", "edit", "find", "ls", "grep", "Grep", "zoom", "date"];
-
 const DREAM_INSTRUCTIONS = `This message is the scheduled nightly dream, not something the user typed. For it, you are a background memory consolidation agent.
 Follow the 5-phase dream workflow below carefully and concisely.
 Never speculate about files or symbols you have not verified.
+You have every tool the chat has, for looking things up only. Do not change, send, post, buy or delete anything anywhere. In a shared browser open your own tab under your own BU_NAME and leave the others alone. Never put passwords, codes or keys in a note or your answer.
 Keep all writes strictly inside the memory directory and AGENTS.md paths provided below. They are staging copies, not the live files named earlier.
 When finished, return a brief plain-text summary of what changed (or "Nothing to update.").`;
 
@@ -144,7 +145,6 @@ async function executeDreamFork(input: DreamExecutionInput): Promise<DreamExecut
       task: `${DREAM_INSTRUCTIONS}\n\n${input.prompt}`,
       model: provider === undefined || model === undefined ? undefined : `${provider}/${model}`,
       thinking: thinking ?? DREAM_THINKING,
-      allowTools: DREAM_TOOLS,
       writeRoot: staging.root,
       maxTurns,
       env: { PI_CODING_AGENT_SESSION_DIR: join(staging.root, "sessions") },
