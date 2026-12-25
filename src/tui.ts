@@ -816,6 +816,7 @@ export default function ypiTui(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", () => {
+    activeCtx = undefined;
     unsubscribeTerminalInput?.();
     unsubscribeTerminalInput = undefined;
     autoExit.onSessionShutdown();
