@@ -10,49 +10,8 @@ export type Theme = ExtensionContext["ui"]["theme"];
 export type ForegroundToken = Parameters<Theme["fg"]>[0];
 
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
-const SPARKS = ["▁", "▂", "▃", "▄", "▅", "▆", "▇"] as const;
-const EFFORT_BARS = ["▂", "▄", "▆", "█"] as const;
-const EFFORT_RANK = new Map([
-  ["off", 0],
-  ["minimal", 1],
-  ["low", 1],
-  ["medium", 2],
-  ["high", 3],
-  ["xhigh", 4],
-  ["max", 4],
-]);
-
 export function spinnerFrame(now: number = Date.now()): string {
   return SPINNER[Math.floor(now / 90) % SPINNER.length] ?? SPINNER[0];
-}
-
-export function thinkingToken(level: string): ForegroundToken {
-  switch (level) {
-    case "off":
-      return "thinkingOff";
-    case "minimal":
-      return "thinkingMinimal";
-    case "low":
-      return "thinkingLow";
-    case "medium":
-      return "thinkingMedium";
-    case "high":
-      return "thinkingHigh";
-    case "xhigh":
-      return "thinkingXhigh";
-    case "max":
-      return "thinkingMax";
-    default:
-      return "accent";
-  }
-}
-
-export function effortMeter(theme: Theme, level: string): string {
-  const rank = EFFORT_RANK.get(level) ?? 0;
-  const token = thinkingToken(level);
-  return EFFORT_BARS.map((bar, index) =>
-    index < rank ? theme.fg(token, bar) : theme.fg("border", bar),
-  ).join("");
 }
 
 export type PaintColor = Theme["colors"][ForegroundToken];
@@ -92,19 +51,6 @@ export function remainingBar(theme: Theme, remainingPercent: number, width: numb
     theme.style("━".repeat(filled), { fg: color }) +
     theme.fg("border", "─".repeat(Math.max(0, width - filled)))
   );
-}
-
-export function sparkline(theme: Theme, samples: readonly number[], width: number): string {
-  const shown = samples.slice(-width);
-  const peak = Math.max(1, ...shown);
-  const bars = shown.map((value) => {
-    const ratio = Math.max(0, Math.min(1, value / peak));
-    const glyph = SPARKS[Math.round(ratio * (SPARKS.length - 1))] ?? SPARKS[0];
-    return theme.style(glyph, {
-      fg: blend(theme.colors.border, theme.colors.accent, 0.35 + ratio * 0.65),
-    });
-  });
-  return theme.fg("border", "▁".repeat(width - shown.length)) + bars.join("");
 }
 
 export function fit(text: string, width: number): string {

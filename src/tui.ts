@@ -22,6 +22,7 @@ import { CALM_EVENT, LEGACY_CALM_EVENT, loadCalmPreference, parseCalmEvent } fro
 import { readDreamIndicator } from "./dream-store.ts";
 import { YpiEditor } from "./editor.ts";
 import { createShip, SHIP_TICK_MS } from "./ship.ts";
+import { createSpeedMeter } from "./speed.ts";
 import {
   type ContextStatus,
   renderStatusLine,
@@ -70,8 +71,6 @@ const OPTCHAT_CONTEXT_EVENT = "ypi:optchat-context";
 const TIERS_KEY = "pi-tiers";
 const HIDDEN_STATUS_KEYS = new Set(["tokens-per-second", FAST_MODE_KEY, TIERS_KEY]);
 const TIERS_PROVIDER = "tier";
-const RATE_SAMPLE_MS = 250;
-const RATE_SAMPLES = 24;
 const GAUGE_EASE = 0.22;
 const GAUGE_SETTLED = 0.002;
 const DREAM_POLL_MS = 5000;
@@ -288,11 +287,7 @@ interface TierEntryData {
 const THINKING_LABEL = "▸ thinking";
 
 export default function ypiTui(pi: ExtensionAPI): void {
-  let speed:
-    | { readonly start: number; chars: number; sampledAt: number; sampledChars: number }
-    | undefined;
-  let rateSamples: number[] = [];
-  let lastRate: number | undefined;
+  let speed = createSpeedMeter();
   let tierRoute: TierRoute | null = null;
   let requestFooterRender: (() => void) | undefined;
   let requestEditorRender: (() => void) | undefined;
@@ -637,9 +632,6 @@ export default function ypiTui(pi: ExtensionAPI): void {
       requestFooterRender = () => {
         tui.requestRender();
       };
-      const unsubscribeBranch = footerData.onBranchChange(() => {
-        tui.requestRender();
-      });
       let cache: SessionStats | undefined;
       invalidateStats = () => {
         cache = undefined;
@@ -664,7 +656,6 @@ export default function ypiTui(pi: ExtensionAPI): void {
 
       return {
         dispose() {
-          unsubscribeBranch();
           requestFooterRender = undefined;
           invalidateStats = undefined;
         },
@@ -681,16 +672,14 @@ export default function ypiTui(pi: ExtensionAPI): void {
               context: contextStatus(),
               profile,
               cwd: ctx.sessionManager.getCwd(),
-              branch: footerData.getGitBranch(),
               dream: dreamState(profile),
               notices: [...statuses]
                 .filter(([key]) => !HIDDEN_STATUS_KEYS.has(key))
                 .toSorted(([a], [b]) => a.localeCompare(b))
                 .map(([, text]) => readableNotice(text))
                 .filter((text) => text.length > 0),
-              rate: lastRate,
-              rateSamples,
-              streaming: speed !== undefined,
+              rate: speed.rate(),
+              streaming: working(),
               cacheHitRatio: prompt > 0 ? totals.cacheRead / prompt : undefined,
               cost: totals.cost,
               model: modelStatus(ctx, (statuses.get(FAST_MODE_KEY) ?? "").trim()),
@@ -707,6 +696,7 @@ export default function ypiTui(pi: ExtensionAPI): void {
   pi.on("session_start", (_event, ctx) => {
     toolRows.clear();
     activeCtx = ctx;
+    speed = createSpeedMeter();
     streamingMessage = undefined;
     groupCache = undefined;
     queuedPrompts.length = 0;
@@ -750,38 +740,20 @@ export default function ypiTui(pi: ExtensionAPI): void {
   });
 
   pi.on("turn_start", () => {
-    const now = Date.now();
-    speed = { start: now, chars: 0, sampledAt: now, sampledChars: 0 };
     activity.startTurn();
   });
 
   pi.on("message_update", (event) => {
     streamingMessage = event.message;
     const update = event.assistantMessageEvent;
-    const now = Date.now();
-    if (speed !== undefined && speed.chars === 0 && update.type !== "start") {
-      speed = { ...speed, start: now, sampledAt: now };
-    }
     activity.onAssistantEvent(update.type);
-    if (speed === undefined || !("delta" in update)) return;
-    speed.chars += update.delta.length;
-    const elapsed = now - speed.sampledAt;
-    if (elapsed < RATE_SAMPLE_MS) return;
-    const sample = (speed.chars - speed.sampledChars) / 4 / (elapsed / 1000);
-    rateSamples = [...rateSamples, sample].slice(-RATE_SAMPLES);
-    speed.sampledAt = now;
-    speed.sampledChars = speed.chars;
-    lastRate = speed.chars / 4 / Math.max(0.001, (now - speed.start) / 1000);
-    requestFooterRender?.();
+    speed.stream("delta" in update ? update.delta : "");
   });
 
   pi.on("message_end", (event) => {
     if (event.message.role !== "assistant") return;
     streamingMessage = event.message;
-    if (speed === undefined || speed.chars === 0) return;
-    const seconds = (Date.now() - speed.start) / 1000;
-    const output = parseUsage(Reflect.get(event.message, "usage"))?.output ?? 0;
-    if (output > 0 && seconds > 0.05) lastRate = output / seconds;
+    speed.finishReply(event.message);
     requestFooterRender?.();
   });
 
@@ -801,7 +773,7 @@ export default function ypiTui(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_settled", (event, ctx) => {
-    speed = undefined;
+    speed.finishTurn();
     streamingMessage = undefined;
     queuedPrompts.length = 0;
     activity.settleAgent();

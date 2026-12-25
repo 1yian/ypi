@@ -41,14 +41,12 @@ import {
   type TiersDoc,
 } from "./tiers-doc.ts";
 import {
-  effortMeter,
   highlight,
   pad,
   remainingBar,
   shortDuration,
   shortModel,
   spread,
-  thinkingToken,
   type Theme,
 } from "./visuals.ts";
 
@@ -460,16 +458,17 @@ export function createTiersTab(options: TiersTabOptions): HubTab {
       selectRung(index);
       run();
     };
-    const named = width >= NARROW_DETAIL;
     const provider = width >= PROVIDER_DETAIL;
     const gap = width < TIGHT_DETAIL ? "" : " ";
-    const effortWidth = named ? EFFORT_NAME_WIDTH + 1 : 0;
-    const fixed = 15 + 8 * gap.length + effortWidth + (provider ? PROVIDER_WIDTH + 1 : 0);
+    const effortWidth =
+      width >= NARROW_DETAIL
+        ? EFFORT_NAME_WIDTH
+        : Math.max(...rungs.map((other) => other.effort.length));
+    const fixed = 11 + effortWidth + 8 * gap.length + (provider ? PROVIDER_WIDTH + 1 : 0);
     const modelWidth = Math.max(4, Math.min(26, width - fixed));
     const level = EFFORTS.indexOf(entry.effort);
-    const effortName = named
-      ? ` ${theme.fg(thinkingToken(entry.effort), pad(entry.effort, EFFORT_NAME_WIDTH))}`
-      : "";
+    const lead = Math.floor((effortWidth - entry.effort.length) / 2);
+    const centeredEffort = `${" ".repeat(Math.max(0, lead))}${entry.effort}`;
     const removable = !inherited && (rungs.length > 1 || scope !== undefined);
     const place = theme.fg(index === 0 ? "accent" : "dim", `${index + 1}`.padEnd(2));
     const model = theme.fg("text", pad(shortModel(entry.model), modelWidth));
@@ -498,7 +497,7 @@ export function createTiersTab(options: TiersTabOptions): HubTab {
           changeEffort(-1);
         }),
       ),
-      `${effortMeter(theme, entry.effort)}${effortName}`,
+      theme.fg("muted", pad(centeredEffort, effortWidth)),
       icon(
         theme,
         `${gap}›${gap}`,
