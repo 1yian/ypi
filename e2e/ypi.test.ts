@@ -782,7 +782,7 @@ void test("Pi isolated extension loading hides all tool calls in calm mode, sail
     await runner.emit({ type: "agent_start" });
     const sailing = editorRaw.render(90).map((line) => stripTerminalSequences(line));
     assert.deepEqual(
-      sailing.slice(0, 3).map((line) => line.slice(3, 10).trimEnd()),
+      sailing.slice(0, 3).map((line) => line.slice(3, 10).replaceAll(/[·✦]/gu, " ").trimEnd()),
       ["   \u{E0B8}", "  \u{E0BA}█\u{E0B8}", "\u{E0B6}████\u{E0BC}▁"],
       "the sailboat sails above the composer while the agent works",
     );

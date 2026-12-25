@@ -531,7 +531,6 @@ export default function ypiTui(pi: ExtensionAPI): void {
       };
       return new YpiEditor(tui, editorTheme, keybindings, {
         getTheme: () => ctx.ui.theme,
-        getThinkingLevel: () => pi.getThinkingLevel(),
         getActivitySnapshot: () => activity.snapshot(),
         getShip: () => (calmActive && (working() || ship.moving()) ? ship : undefined),
         getProvider: () => tierRoute?.provider ?? ctx.model?.provider,

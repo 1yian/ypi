@@ -7,15 +7,14 @@ import {
   type TUI,
 } from "@earendil-works/pi-tui";
 import type { ActivitySnapshot } from "./activity.ts";
-import { phaseRailToken, renderActivityBorder } from "./activity-renderer.ts";
+import { renderActivityBorder } from "./activity-renderer.ts";
 import { SHIP_MIN_WIDTH, type Ship } from "./ship.ts";
-import { fit, pad, thinkingToken, type ForegroundToken, type Theme } from "./visuals.ts";
+import { fit, pad, type Theme } from "./visuals.ts";
 
 const FRAME_MIN_WIDTH = 12;
 
 export interface YpiEditorCallbacks {
   readonly getTheme: () => Theme;
-  readonly getThinkingLevel: () => string;
   readonly getShip: () => Ship | undefined;
   readonly getActivitySnapshot: () => ActivitySnapshot;
   readonly getProvider: () => string | undefined;
@@ -129,12 +128,6 @@ export class YpiEditor extends CustomEditor {
     return this.getText().trimStart().startsWith("!");
   }
 
-  private frameToken(): ForegroundToken {
-    if (this.isBashDraft()) return "bashMode";
-    const active = phaseRailToken(this.callbacks.getActivitySnapshot().phase);
-    return active ?? thinkingToken(this.callbacks.getThinkingLevel());
-  }
-
   public override renderTopBorder(width: number, hiddenLineCount: number): string {
     if (width <= 0) return "";
     return renderActivityBorder({
@@ -179,7 +172,7 @@ export class YpiEditor extends CustomEditor {
     if (bodyEnd < 1) return lines;
 
     const theme = this.callbacks.getTheme();
-    const edge = (text: string): string => theme.fg(this.frameToken(), text);
+    const edge = (text: string): string => theme.fg("border", text);
     const ship = width >= SHIP_MIN_WIDTH ? this.callbacks.getShip() : undefined;
     const sea = ship?.render(theme, width - 2).map((row) => ` ${row} `) ?? [];
     this.shipRows = sea.length;

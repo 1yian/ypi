@@ -22,7 +22,7 @@ export interface ActivityBorderOptions {
   readonly now?: number;
 }
 
-export function phaseRailToken(phase: ActivityPhase): ForegroundToken | undefined {
+function phaseRailToken(phase: ActivityPhase): ForegroundToken | undefined {
   if (phase === "idle") return undefined;
   if (phase === "thinking") return "accent";
   if (phase === "working") return "mdLink";
@@ -59,7 +59,7 @@ function renderScanner(cells: number, tick: number, token: ForegroundToken, them
       intensity >= 0.72
         ? blend(primary, peak, (intensity - 0.72) / 0.28)
         : blend(theme.colors.border, primary, Math.min(1, intensity * 1.15));
-    output += theme.style("━", { fg: color });
+    output += theme.style("─", { fg: color });
   }
   return output;
 }
