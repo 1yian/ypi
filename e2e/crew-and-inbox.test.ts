@@ -67,6 +67,7 @@ function setUp() {
     YPI_PI_BIN: join(bin, "pi"),
     PI_CODING_AGENT_DIR: join(dir, "agent"),
     PI_CODING_AGENT_SESSION_DIR: join(dir, "kept sessions"),
+    OPTCHAT_HOME: join(dir, "optchat"),
     YPI_CHAT: "main",
     FAKE_HERDR_DIR: dir,
     HERDR_ENV: "",
