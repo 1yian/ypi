@@ -204,7 +204,7 @@ async function runOptChatPromptProbe(options: {
     );
 
     const notifications: string[] = [];
-    const activeTools = new Set<string>(["read", "edit", "write", "zoom", "date"]);
+    const activeTools = new Set<string>(["read", "bash", "zoom", "date"]);
 
     runner.bindCore(
       {
@@ -242,7 +242,7 @@ async function runOptChatPromptProbe(options: {
         compact: noop,
         getSystemPrompt: () => "",
         getSystemPromptOptions: () => ({
-          selectedTools: ["read", "edit", "write", "zoom", "date"],
+          selectedTools: ["read", "bash", "zoom", "date"],
           cwd: options.cwd,
           contextFiles: [],
           skills: [],
@@ -271,7 +271,7 @@ async function runOptChatPromptProbe(options: {
         { messageType: "user", prompt: "hello" },
         {
           cwd: options.cwd,
-          selectedTools: ["read", "edit", "write", "zoom", "date"],
+          selectedTools: ["read", "bash", "zoom", "date"],
           hiddenTools: [],
           toolSnippets: {},
           toolGuidelines: {},

@@ -10,7 +10,6 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
@@ -278,11 +277,8 @@ void test("a chat forks itself mid-turn, sharing its cached prefix and writing n
     }
     return `parent reply to ${lastSaid(request).slice(-40)}`;
   });
-  const link = join(lab.dir, "shortcut");
   forkSteps = [
     { name: "zoom", args: { id: 0 } },
-    { name: "write", args: { path: join(lab.chatDir, "memory", "sneaky.md"), content: "no" } },
-    { name: "write", args: { path: join(link, "sneaky.md"), content: "no" } },
     {
       name: "bash",
       args: {
@@ -293,7 +289,6 @@ void test("a chat forks itself mid-turn, sharing its cached prefix and writing n
 
   await lab.say("remember the violet teapot");
   for (const word of ["one", "two", "three", "four", "five"]) await lab.say(`also ${word}`);
-  symlinkSync(join(lab.chatDir, "memory"), link);
   await lab.say("now delegate it");
 
   const forked = lab.requests.filter((request) => isFork(request));
@@ -327,8 +322,6 @@ void test("a chat forks itself mid-turn, sharing its cached prefix and writing n
 
   const results = toolResults(forked.at(-1) ?? first);
   assert.match(results, /remember the violet teapot/u);
-  assert.match(results, /A fork never writes to the chat it was forked from\./u);
-  assert.equal(results.match(/A fork never writes to the chat/gu)?.length, 2);
   assert.match(results, /A fork reports through its final answer/u);
   assert.match(results, /A fork cannot fork again\./u);
 
@@ -336,7 +329,6 @@ void test("a chat forks itself mid-turn, sharing its cached prefix and writing n
   assert.ok(after !== undefined);
   assert.match(toolResults(after), /fork answer: violet teapot/u);
   assert.doesNotMatch(lab.memoryLog(), /You are a fork of this conversation/u);
-  assert.equal(existsSync(join(lab.chatDir, "memory", "sneaky.md")), false);
   assert.equal(existsSync(join(lab.chatDir, "inbox")), false);
 });
 
@@ -396,9 +388,10 @@ void test("the nightly dream runs as a fork of main and lands its notes", async 
       if (!isFork(request)) return "noted";
       const notes = /Memory directory: `([^`]+)`/u.exec(everything(request))?.[1];
       const calls: Call[] = [
-        { name: "write", args: { path: join(lab.chatDir, "memory", "direct.md"), content: "no" } },
-        { name: "write", args: { path: `${notes}/teapot.md`, content: "violet\n" } },
-        { name: "write", args: { path: `${notes}/old.md`, content: "" } },
+        {
+          name: "bash",
+          args: { command: `echo violet > "${notes}/teapot.md"; : > "${notes}/old.md"` },
+        },
         { name: "bash", args: { command: "cat meeting-notes.txt" } },
       ];
       step += 1;
@@ -433,45 +426,49 @@ void test("the nightly dream runs as a fork of main and lands its notes", async 
   assert.match(JSON.stringify(first.messages.at(-1)), /"effort":"low"/u);
   const last = lab.requests.at(-1);
   assert.ok(last !== undefined);
-  assert.match(toolResults(last), /may only write inside/u);
   assert.match(toolResults(last), /launch moved to friday/u);
   assert.match(said(rules[0]), /Do not change, send, post, buy or delete anything/u);
   assert.deepEqual(readdirSync(join(lab.chatDir, "memory")), ["teapot.md"]);
   assert.equal(readFileSync(join(lab.chatDir, "memory", "teapot.md"), "utf8"), "violet\n");
 });
 
-void test("codemode is on by default, and a fork's scripts keep the fork's limits", async (t) => {
-  let sneaky = "";
+void test("codemode is on, bash replaces the file tools, and a fork's scripts keep its limits", async (t) => {
   const lab = await setUp(t, (request) => {
     if (/Script (completed|failed)/u.test(JSON.stringify(conversation(request).at(-1)))) {
       return "done";
     }
     const code = isFork(request)
-      ? `await tools.write({ path: ${JSON.stringify(sneaky)}, content: "no" });`
+      ? 'await tools.bash({ command: "touch escaped" });'
       : 'const run = await tools.bash({ command: "echo answer $((6 * 7)); exit 3" }); return [run.output.trim(), "code", run.exit_code].join(" ");';
     return { name: "codemode", args: { code } };
   });
-  sneaky = join(lab.chatDir, "memory", "sneaky.md");
 
   await lab.say("add it up in a script");
   const offered = lab.requests[0]?.tools.map((tool) => tool.name) ?? [];
   assert.deepEqual(
-    ["read", "bash", "edit", "write", "codemode"].filter((name) => !offered.includes(name)),
-    [],
+    offered.filter((name) => /^(?:read|bash|codemode|edit|write|grep|find|ls)$/iu.test(name)),
+    ["read", "bash", "codemode"],
   );
   assert.match(
     toolResults(lab.requests.at(-1) ?? assert.fail()),
     /Script completed.*answer 42 code 3/u,
   );
 
-  const forked = await lab.ypi("spawn", "--fork-from", "main", "Implement this.");
+  const forked = await lab.ypi(
+    "spawn",
+    "--fork-from",
+    "main",
+    "--allow-tools",
+    "codemode,read",
+    "Implement this.",
+  );
 
   assert.equal(forked.code, 0, forked.stderr);
   assert.match(
     toolResults(lab.requests.at(-1) ?? assert.fail()),
-    /Script failed.*A fork never writes to the chat it was forked from\./u,
+    /Script failed.*This fork may only use these tools: codemode, read\./u,
   );
-  assert.equal(existsSync(sneaky), false);
+  assert.equal(existsSync(join(lab.dir, "escaped")), false);
 });
 
 void test("a fork can use the web tools its chat turned on mid-conversation", async (t) => {

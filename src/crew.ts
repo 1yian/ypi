@@ -288,7 +288,7 @@ function runHeadless(job: Job, timeout?: number) {
 
 export interface ForkRequest extends Pick<
   Fork,
-  "chatDir" | "allowTools" | "writeRoot" | "instructions" | "maxTurns"
+  "chatDir" | "allowTools" | "instructions" | "maxTurns"
 > {
   readonly name: string;
   readonly task: string;
@@ -300,12 +300,12 @@ export interface ForkRequest extends Pick<
 
 async function withForkJob<T>(request: ForkRequest, run: (job: Job) => Promise<T> | T): Promise<T> {
   if (process.env[IN_FORK_ENV] !== undefined) throw new Error("A fork cannot fork again.");
-  const { chatDir, allowTools, writeRoot, instructions, maxTurns } = request;
+  const { chatDir, allowTools, instructions, maxTurns } = request;
   const point = readForkPoint(chatDir);
   const dir = mkdtempSync(join(tmpdir(), "ypi-fork-"));
   try {
     const file = join(dir, "fork.json");
-    const fork: Fork = { ...point, chatDir, allowTools, writeRoot, instructions, maxTurns };
+    const fork: Fork = { ...point, chatDir, allowTools, instructions, maxTurns };
     writeFileSync(file, JSON.stringify(fork), { mode: 0o600 });
     return await run({
       name: request.name,

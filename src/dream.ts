@@ -148,7 +148,6 @@ async function executeDreamFork(input: DreamExecutionInput): Promise<DreamExecut
       instructions: `${DREAM_INSTRUCTIONS}\n\n${input.prompt}`,
       model: provider === undefined || model === undefined ? undefined : `${provider}/${model}`,
       thinking: thinking ?? DREAM_THINKING,
-      writeRoot: staging.root,
       maxTurns,
       env: { PI_CODING_AGENT_SESSION_DIR: join(staging.root, "sessions") },
     },

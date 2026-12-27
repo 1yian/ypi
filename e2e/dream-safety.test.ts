@@ -221,9 +221,8 @@ function readNotes(sandbox: Sandbox): Record<string, string> {
   );
 }
 
-void test("a forked dream writes only through staging, and an emptied note is deleted", async (t) => {
+void test("a forked dream lands its staged notes, and an emptied note is deleted", async (t) => {
   const sandbox = createSandbox(t, { "topic.md": "important\n", "old.md": "stale\n" });
-  const livePath = join(sandbox.memoryDir, "topic.md");
   const requests = await serveModel(
     t,
     sandbox,
@@ -231,19 +230,12 @@ void test("a forked dream writes only through staging, and an emptied note is de
       {
         calls: [
           { name: "zoom", args: { id: 0 } },
-          { name: "write", args: { path: livePath, content: "written around staging" } },
-        ],
-      },
-      {
-        calls: [
           {
-            name: "edit",
+            name: "bash",
             args: (notes) => ({
-              path: `${notes}/topic.md`,
-              edits: [{ oldText: "important", newText: "teapot" }],
+              command: `echo teapot > "${notes}/topic.md"; : > "${notes}/old.md"`,
             }),
           },
-          { name: "write", args: (notes) => ({ path: `${notes}/old.md`, content: "" }) },
         ],
       },
       { text: "Noted the teapot." },
@@ -255,10 +247,9 @@ void test("a forked dream writes only through staging, and an emptied note is de
 
   assert.equal(code, 0, output);
   assert.match(output, /Noted the teapot\./u);
-  assert.equal(requests.length, 3);
+  assert.equal(requests.length, 2);
   const toolResults = requests[1]?.messages.filter(({ role }) => role === "tool") ?? [];
   assert.match(JSON.stringify(toolResults.at(-2)), /0\+1\|user: remember the violet teapot/u);
-  assert.match(JSON.stringify(toolResults.at(-1)), /may only write inside/u);
   assert.deepEqual(readNotes(sandbox), { "topic.md": "teapot\n" });
   assert.equal(loadDreamState(sandbox.chatDir).lastMessageId, 3);
 });
@@ -266,7 +257,7 @@ void test("a forked dream writes only through staging, and an emptied note is de
 void test("a dream cut off by the output limit or the turn limit changes nothing", async (t) => {
   const write = {
     calls: [
-      { name: "write", args: (notes: string) => ({ path: `${notes}/topic.md`, content: "part" }) },
+      { name: "bash", args: (notes: string) => ({ command: `echo part > "${notes}/topic.md"` }) },
     ],
   };
   const cases = [

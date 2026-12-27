@@ -192,7 +192,7 @@ export function buildAutoMemoryPrompt(memoryDir: string): string {
   return [
     "## Auto Memory",
     "",
-    `You have a persistent, file-based memory system at \`${memoryDir}\`. This directory already exists - write to it directly with your file tools (do not run \`mkdir\` or check for its existence).`,
+    `You have a persistent, file-based memory system at \`${memoryDir}\`. This directory already exists - write to it directly with \`bash\` (do not run \`mkdir\` or check for its existence).`,
     "",
     instructions,
   ].join("\n");
@@ -213,7 +213,7 @@ Standing instructions file: \`${params.agentsMdPath}\`
 Previous dream completed at: \`${params.lastDreamAt}\` (last message id: \`${params.lastMessageId}\`)
 OptChat messages to review: message \`${params.reviewStartMessageId}\` through \`${params.currentMessageCount - 1}\` (\`${params.currentMessageCount}\` total messages)
 
-Your file-mutation tools (\`write\`, \`edit\`) are strictly scoped to \`${params.memoryDir}\` and \`${params.agentsMdPath}\`. To delete a memory file, write it with empty content. You may use every other tool, including \`bash\`, only to read: change nothing outside those two paths.
+Write only inside \`${params.memoryDir}\` and to \`${params.agentsMdPath}\`, with \`bash\`. To delete a memory file, leave it empty. Everything else you may only read: change nothing outside those two paths.
 
 ---
 

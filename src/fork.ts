@@ -1,6 +1,5 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { getCurrentSystemMessage, getSystemMessageText } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -26,7 +25,6 @@ const ForkPointSchema = z.object({
 const ForkSchema = ForkPointSchema.extend({
   chatDir: z.string(),
   allowTools: z.array(z.string()).optional(),
-  writeRoot: z.string().optional(),
   instructions: z.string().optional(),
   maxTurns: z.number().int().positive().optional(),
 });
@@ -120,33 +118,10 @@ function withInstructions(
   return messages.toSpliced(at + 1, 0, added);
 }
 
-function canonicalPath(path: string): string {
-  if (existsSync(path)) return realpathSync(path);
-  const parent = dirname(path);
-  return parent === path ? path : join(canonicalPath(parent), basename(path));
-}
-
-function isInside(dir: string, path: string): boolean {
-  const rel = relative(canonicalPath(dir), canonicalPath(path));
-  return rel.length > 0 && !rel.startsWith("..");
-}
-
-function refusal(fork: Fork, tool: string, input: unknown, cwd: string): string | undefined {
-  if (fork.allowTools !== undefined && !fork.allowTools.includes(tool)) {
-    return `This fork may only use these tools: ${fork.allowTools.join(", ")}.`;
-  }
-  if (tool !== "write" && tool !== "edit") return undefined;
-  const { data } = z.object({ path: z.string() }).safeParse(input);
-  if (data === undefined) return undefined;
-  const path = resolve(cwd, data.path.replace(/^@/u, "").replace(/^~(?=\/|$)/u, homedir()));
-  if (fork.writeRoot !== undefined) {
-    return isInside(fork.writeRoot, path)
-      ? undefined
-      : `This fork may only write inside ${fork.writeRoot}.`;
-  }
-  return isInside(fork.chatDir, path)
-    ? "A fork never writes to the chat it was forked from."
-    : undefined;
+function refusal(fork: Fork, tool: string): string | undefined {
+  return fork.allowTools === undefined || fork.allowTools.includes(tool)
+    ? undefined
+    : `This fork may only use these tools: ${fork.allowTools.join(", ")}.`;
 }
 
 function projectFilesMissingFrom(
@@ -210,8 +185,8 @@ export function applyForkRules(pi: ExtensionAPI, fork: Fork): void {
     return success ? { ...data, prompt_cache_key: fork.session } : event.payload;
   });
 
-  pi.on("tool_call", (event, ctx) => {
-    const reason = refusal(fork, event.toolName, event.input, ctx.cwd);
+  pi.on("tool_call", (event) => {
+    const reason = refusal(fork, event.toolName);
     return reason === undefined ? undefined : { block: true, reason };
   });
 
