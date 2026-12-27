@@ -167,12 +167,16 @@ function canContinuePlainBranch(branch: readonly SessionEntry[]): boolean {
   return false;
 }
 
-function parseOptchatContextEvent(data: unknown): { readonly tokens: number | null } | undefined {
+type OptchatContext = { readonly tokens: number | null; readonly compactTokens: number };
+
+function parseOptchatContextEvent(data: unknown): OptchatContext | undefined {
   if (!isRecord(data)) return undefined;
   const raw = data["tokens"];
-  if (raw === null) return { tokens: null };
+  const limit = data["compactTokens"];
+  const compactTokens = typeof limit === "number" && limit > 0 ? limit : Infinity;
+  if (raw === null) return { tokens: null, compactTokens };
   if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
-    return { tokens: Math.round(raw) };
+    return { tokens: Math.round(raw), compactTokens };
   }
   return undefined;
 }
@@ -184,14 +188,16 @@ function resolveContextUsage(
   piUsage: ContextUsage,
   optchatActive: boolean,
   optchatContextTokens: number | undefined,
+  optchatCompactTokens: number,
 ): ContextUsage {
   if (!optchatActive || optchatContextTokens === undefined) {
     return piUsage;
   }
-  const contextWindow = piUsage?.contextWindow ?? ctx.model?.contextWindow;
-  if (contextWindow === undefined || contextWindow <= 0) {
+  const modelWindow = piUsage?.contextWindow ?? ctx.model?.contextWindow;
+  if (modelWindow === undefined || modelWindow <= 0) {
     return undefined;
   }
+  const contextWindow = Math.min(modelWindow, optchatCompactTokens);
   return {
     tokens: optchatContextTokens,
     contextWindow,
@@ -300,6 +306,7 @@ export default function ypiTui(pi: ExtensionAPI): void {
   let exportWindow = false;
   let optchatActive = false;
   let optchatContextTokens: number | undefined;
+  let optchatCompactTokens = Infinity;
   let animationTick = 0;
   let ticker: ReturnType<typeof setInterval> | undefined;
   const queuedPrompts: string[] = [];
@@ -414,6 +421,7 @@ export default function ypiTui(pi: ExtensionAPI): void {
             readPiUsage(activeCtx),
             optchatActive,
             optchatContextTokens,
+            optchatCompactTokens,
           );
     if (usage === undefined || usage.contextWindow <= 0) {
       return { tokens: null, window: undefined, ratio: null, shown: 0 };
@@ -482,6 +490,7 @@ export default function ypiTui(pi: ExtensionAPI): void {
     const parsed = parseOptchatContextEvent(data);
     if (parsed === undefined) return;
     optchatContextTokens = parsed.tokens ?? undefined;
+    optchatCompactTokens = parsed.compactTokens;
     invalidateStats?.();
     syncTicker();
     requestFooterRender?.();

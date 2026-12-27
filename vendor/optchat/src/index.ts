@@ -176,7 +176,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
   };
   const emitContext = (tokens: number | undefined) => {
     contextTokens = tokens;
-    pi.events.emit('ypi:optchat-context', { tokens: tokens ?? null });
+    pi.events.emit('ypi:optchat-context', { tokens: tokens ?? null, compactTokens: capabilities.compactTokens });
   };
   const estimateIdleContextTokens = (a: Active, ctx: ExtensionContext): number => {
     if (a.memory.root.length === 0) return 0;
