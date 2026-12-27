@@ -261,27 +261,19 @@ export function refreshBudget(contextWindow: number | undefined, fraction: numbe
   return contextWindow && fraction > 0 ? Math.floor(contextWindow * fraction * 4) : undefined;
 }
 export const chars = (messages: readonly AgentMessage[]) => messages.reduce((sum, m) => sum + messageChars(m), 0);
-/** Where a refresh would cut the run: the last model reply, so its tool calls and their results stay whole. 0 when there is none after the task. */
-export function lastStep(run: readonly AgentMessage[]) {
-  const task = run.findIndex(m => m.role === 'user'), step = run.findLastIndex(m => m.role === 'assistant');
-  return step > task && task >= 0 ? step : 0;
-}
-/** The run's new `keep` and the size it moves into the view, when what is sent since the last refresh passes the budget.
- * What stays verbatim (the task and the last step) must fit in half the budget: a bigger last step, such as many parallel
- * reads, would otherwise pass the budget again on the next call and refresh every call. It waits for a smaller step instead. */
-export function refreshPoint(run: readonly AgentMessage[], keep: number, budget: number | undefined, requested = false) {
-  const cut = lastStep(run), task = run.find(m => m.role === 'user');
-  if (cut <= keep) return undefined;
-  const size = chars(run.slice(keep));
-  if (requested) return { cut, size };
+export function refreshPoint(run: readonly AgentMessage[], turn: number, budget: number | undefined, requested = false) {
+  const first = run.findIndex((m, i) => i >= turn && m.role === 'user'), at = first >= 0 ? first : run.findLastIndex(m => m.role === 'user');
+  const task = run[at], cut = run.findLastIndex(m => m.role === 'assistant');
+  if (!task || cut <= at || cut < 2) return undefined;
+  const size = chars(run);
+  if (requested) return { task, cut, size };
   if (!budget) return undefined;
-  if (size <= budget || (task ? messageChars(task) : 0) + chars(run.slice(cut)) > budget / 2) return undefined;
-  return { cut, size };
+  if (size <= budget || messageChars(task) + chars(run.slice(cut)) > budget / 2) return undefined;
+  return { task, cut, size };
 }
-/** The run as sent after a mid-turn refresh at `keep`: the task verbatim, then the run from `keep` on. Everything between is in the view. */
-export function refreshedRun(run: readonly AgentMessage[], keep: number, note: string): AgentMessage[] {
-  const task = run.find(m => m.role === 'user');
-  if (!keep || !task) return [...run];
+export function refreshedRun(run: readonly AgentMessage[], { task, cut }: { task: AgentMessage; cut: number }, note: string): AgentMessage[] {
+  if (task.role !== 'user') return [...run];
   const content = typeof task.content === 'string' ? [{ type: 'text' as const, text: task.content }] : task.content;
-  return [{ ...task, content: [...content, { type: 'text' as const, text: `\n\n${note}` }] }, ...run.slice(keep)];
+  const text = `\n\n${note}`;
+  return [{ ...task, content: [...content.filter(c => c.type !== 'text' || c.text !== text), { type: 'text' as const, text }] }, ...run.slice(cut)];
 }

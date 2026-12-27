@@ -127,7 +127,8 @@ To change any of this, create `<cwd>/.pi/optchat.json` or `~/.pi/agent/optchat.j
 ```
 
 - `"chat"` is the chat a plain interactive `ypi` opens. Leave it out to start a new one each time. `YPI_CHAT=<name>` does the same.
-- `"compactTokens"` compacts earlier than the model's limit.
+- `"compactTokens"` compacts earlier than the model's limit, at the start of a turn or in the middle of one.
+- `"compactOnCacheExpiry"` (on by default) also compacts when the next request would miss the prompt cache: the pause since the last request is longer than the cache lifetime the provider granted (Anthropic reports 5 minutes or 1 hour), as the model's `promptCache` declares it. A model that declares none compacts only on size.
 - `"enabled": false` or `YPI_OPTCHAT=0` turns memory off.
 
 The old names `profile`, `foldTokens`, `foldOnCacheExpiry`, and `YPI_OPTCHAT_PROFILE` still work.

@@ -77,7 +77,7 @@ export const version = ((): string | undefined => {
 const brand = version ? `OptChat v${version}` : 'OptChat';
 
 const ANSWER_ROOM = 32_768;
-export interface OptChatCapabilities { resolveChat: (event: SessionStartEvent, ctx: ExtensionContext) => { name: string; copied: boolean }; guardedContextPath?: string; subagents?: boolean; viewBudget?: number; transientCustomTypes?: readonly string[]; compactTokens?: number; compactAfterIdle?: (model: ExtensionContext['model']) => number | undefined }
+export interface OptChatCapabilities { resolveChat: (event: SessionStartEvent, ctx: ExtensionContext) => { name: string; copied: boolean }; guardedContextPath?: string; subagents?: boolean; viewBudget?: number; transientCustomTypes?: readonly string[]; compactTokens?: number; compactOnColdCache?: boolean }
 
 export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilities) {
   const subagentsEnabled = capabilities.subagents !== false;
@@ -89,13 +89,11 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
   let capped = 0;
   let previous: AgentMessage[] = [];
   let logged = 0;
-  /** After a mid-turn refresh (#146), the run is sent from here on, after its task; 0 sends it whole. */
-  let keep = 0;
+  let turn = 0;
   let view: string | undefined;
   let prompt = '';
   let runStarted = false;
   let compactRequested = false;
-  let settledAt: number | undefined;
   let sessionBase = 0;
   let contextTokens: number | undefined;
   let providerContextTokens: number | undefined;
@@ -201,7 +199,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
       await old.memory.close(); await checkpoints;
     } finally {
       await old.memory.close(); await old.unlock(); active = undefined;
-      run = []; capped = 0; previous = []; logged = 0; keep = 0; view = undefined; runStarted = false; compactRequested = false; settledAt = undefined; sessionBase = 0; providerContextTokens = undefined; trailingContextChars = 0; contextTokens = undefined; receipts.clear(); prompt = ''; idle = () => true;
+      run = []; capped = 0; previous = []; logged = 0; turn = 0; view = undefined; runStarted = false; compactRequested = false; sessionBase = 0; providerContextTokens = undefined; trailingContextChars = 0; contextTokens = undefined; receipts.clear(); prompt = ''; idle = () => true;
       untitle?.(); untitle = undefined; title.clear(); working = false;
     }
   };
@@ -270,11 +268,10 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
     run = [];
     capped = 0;
     logged = 0;
-    keep = 0;
+    turn = 0;
     view = undefined;
     previous = [];
     receipts.clear();
-    settledAt = undefined;
     providerContextTokens = undefined;
     trailingContextChars = 0;
     a.inbox.clear();
@@ -373,15 +370,19 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
     }
     return { action: 'continue' };
   });
-  const cacheIdleMs = (ctx: ExtensionContext): number => {
-    if (settledAt !== undefined) return Date.now() - settledAt;
-    const last = ctx.sessionManager.getBranch().filter(e => e.type === 'message' && e.message.role === 'assistant').at(-1);
-    return last ? Date.now() - Date.parse(last.timestamp) : 0;
-  };
+  const sentReplies = (ctx: ExtensionContext) =>
+    ctx.sessionManager.getBranch().flatMap(e => e.type === 'message' && e.message.role === 'assistant' && e.message.usage.totalTokens > 0 ? [e.message] : []);
   const cachedModel = (ctx: ExtensionContext): ExtensionContext['model'] => {
     if (ctx.model?.api !== 'pi-virtual') return ctx.model;
-    const last = ctx.sessionManager.getBranch().filter(e => e.type === 'message' && e.message.role === 'assistant' && e.message.stopReason !== 'error' && e.message.stopReason !== 'aborted').at(-1);
-    return last?.type === 'message' && last.message.role === 'assistant' ? ctx.modelRegistry.find(last.message.provider, last.message.model) : undefined;
+    const last = sentReplies(ctx).at(-1);
+    return last && ctx.modelRegistry.find(last.provider, last.model);
+  };
+  const cacheCold = (ctx: ExtensionContext): boolean => {
+    if (!capabilities.compactOnColdCache) return false;
+    const sent = sentReplies(ctx), last = sent.at(-1);
+    const granted = sent.findLast(reply => reply.usage.cacheWrite > 0)?.usage.cacheWrite1h ? 'long' : 'short';
+    const seconds = cachedModel(ctx)?.promptCache?.[granted];
+    return last !== undefined && seconds !== undefined && Date.now() - last.timestamp >= seconds * 1000;
   };
   const effectiveCompactTokens = (ctx: ExtensionContext): number | undefined => {
     const limit = capabilities.compactTokens;
@@ -390,17 +391,19 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
     return contextWindow !== undefined && contextWindow > 0 ? Math.min(limit, contextWindow - Math.min(ANSWER_ROOM, Math.round(contextWindow / 8))) : limit;
   };
   const usedTokens = () => providerContextTokens === undefined ? 0 : providerContextTokens + Math.ceil(trailingContextChars / 4);
-  const charsPerToken = () => usedTokens() > 0 ? Math.min(4, ((view?.length ?? 0) + chars(refreshedRun(run, keep, ''))) / usedTokens()) : 4;
+  const charsPerToken = () => usedTokens() > 0 ? Math.min(4, ((view?.length ?? 0) + chars(run)) / usedTokens()) : 4;
+  const lastExchange = (ctx: ExtensionContext) => {
+    const config = active?.config;
+    return config?.previousExchange ? previousExchange(ctx.sessionManager.getBranch(), config.previousExchangeKB * 1000) : [];
+  };
   const startRun = (ctx: ExtensionContext) => {
-    flush(); keep = 0; runStarted = true;
+    flush(); runStarted = true;
     const compactAt = effectiveCompactTokens(ctx);
-    const idleLimit = compactAt === undefined ? undefined : capabilities.compactAfterIdle?.(cachedModel(ctx));
-    const cold = idleLimit !== undefined && cacheIdleMs(ctx) >= idleLimit;
-    if (compactAt === undefined || view === undefined || cold || Math.max((view.length + chars(run) + capped) / 4, usedTokens()) >= compactAt) {
+    if (compactAt === undefined || view === undefined || cacheCold(ctx) || Math.max((view.length + chars(run) + capped) / 4, usedTokens()) >= compactAt) {
       run = []; capped = 0; logged = 0; view = undefined; providerContextTokens = undefined; trailingContextChars = 0;
-      const config = active?.config;
-      previous = config?.previousExchange ? previousExchange(ctx.sessionManager.getBranch(), config.previousExchangeKB * 1000) : [];
+      previous = lastExchange(ctx);
     }
+    turn = run.length;
     pi.appendEntry(RUN_BOUNDARY, { state: 'start' });
   };
   // A report sent while Pi is idle starts its run without before_agent_start; it reuses the last built prompt.
@@ -436,12 +439,12 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
         }
       }
       logged = Math.min(logged, run.length);
-      keep = Math.min(keep, run.length);
+      turn = Math.min(turn, run.length);
       if (run.at(-1)?.role === 'assistant') {
         run = [];
         capped = 0;
         logged = 0;
-        keep = 0;
+        turn = 0;
         view = undefined;
         providerContextTokens = undefined;
         trailingContextChars = 0;
@@ -545,19 +548,20 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
       const turnBudget = compactLimit !== undefined
         ? Math.max(0, compactLimit * charsPerToken() - view.length)
         : refreshBudget(ctx.model?.contextWindow, refreshFraction(a.config.refreshAt));
-      const refresh = refreshPoint(run, keep, turnBudget, compactRequested);
+      const refresh = refreshPoint(run, turn, turnBudget, compactRequested || compactLimit !== undefined && cacheCold(ctx));
       compactRequested = false;
       if (refresh) {
-        const { cut, size } = refresh, began = Date.now();
+        const { size } = refresh, began = Date.now();
         const detail = `${Math.round(size / 4000)}k`;
         ctx.ui.setWorkingMessage(`OptChat: moving this turn's ${detail} tokens into memory…`);
         pi.events.emit('ypi:optchat-compacting', { active: true, detail });
         try { flush(); await a.memory.settle(ctx.signal); } finally { ctx.ui.setWorkingMessage(); pi.events.emit('ypi:optchat-compacting', { active: false }); }
-        view = a.memory.render(); keep = cut; viewRebuilt = true;
+        view = a.memory.render(); viewRebuilt = true;
+        run = refreshedRun(run, refresh, TURN_REFRESHED); logged = run.length; turn = 0; capped = 0; previous = lastExchange(ctx);
         if (subagentsEnabled) ctx.ui.notify(`OptChat moved ${detail} tokens of this turn into memory (${((Date.now() - began) / 1000).toFixed(1)}s).`, 'info');
       }
       // Built on every call, unlike the view, so it is never out of date; it goes last, after everything cached.
-      const messages = buildContext(event.messages, refreshedRun(run, keep, TURN_REFRESHED), view, promptFor(prompt, a.config, viewDoc), previous, subagentsEnabled && a.children ? atWork(a.children.working) : undefined);
+      const messages = buildContext(event.messages, run, view, promptFor(prompt, a.config, viewDoc), previous, subagentsEnabled && a.children ? atWork(a.children.working) : undefined);
       if (viewRebuilt || providerContextTokens === undefined) {
         providerContextTokens = undefined;
         trailingContextChars = 0;
@@ -591,9 +595,8 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
       run = [];
       capped = 0;
       logged = 0;
-      keep = 0;
+      turn = 0;
       view = undefined;
-      settledAt = Date.now();
       providerContextTokens = undefined;
       trailingContextChars = 0;
       status(ctx);
@@ -635,7 +638,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
     // A report steered into this run that never reached it (Esc or a dequeue cleared Pi's queue) is sent again, now as its own turn.
     if (active && !fault && !stopping) for (const r of reports) if (r.steered && !r.batch) sendReport(r);
     if (runStarted) pi.appendEntry(RUN_BOUNDARY, { state: 'end' });
-    runStarted = false; settledAt = Date.now(); status(ctx);
+    runStarted = false; status(ctx);
     working = false; showTitle(ctx);
     if (compactRequested) { compactRequested = false; await compactNow(ctx); }
     if (active) {

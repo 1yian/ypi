@@ -43,17 +43,11 @@ interface OptChatCapabilities {
   readonly viewBudget?: number;
   readonly transientCustomTypes?: readonly string[];
   readonly compactTokens?: number;
-  readonly compactAfterIdle?: (model: ExtensionContext["model"]) => number | undefined;
+  readonly compactOnColdCache?: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
-}
-
-function cacheLifetimeMs(model: ExtensionContext["model"]): number | undefined {
-  const tier = process.env["PI_CACHE_RETENTION"] === "long" ? "long" : "short";
-  const seconds = model?.promptCache?.[tier];
-  return seconds === undefined ? undefined : seconds * 1000;
 }
 
 function callExport(mod: unknown, name: string, source: string, args: unknown[]): unknown {
@@ -247,7 +241,7 @@ export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
     subagents: false,
     ...(config.viewBudget !== undefined ? { viewBudget: config.viewBudget } : {}),
     ...(config.compactTokens !== undefined ? { compactTokens: config.compactTokens } : {}),
-    ...(config.compactOnCacheExpiry ? { compactAfterIdle: cacheLifetimeMs } : {}),
+    compactOnColdCache: config.compactOnCacheExpiry,
     transientCustomTypes,
   };
   await Promise.resolve(callExport(optchatRaw, "default", optchatUrl, [pi, capabilities]));
