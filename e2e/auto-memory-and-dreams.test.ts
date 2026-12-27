@@ -328,14 +328,14 @@ void test("Auto Memory injects only for the main chat, stays prompt-cache stable
       assert.ok(autoMem1 !== undefined, "expected auto_memory section for the main chat");
       assert.ok(autoMem1.includes("## Auto Memory"));
       assert.ok(autoMem1.includes(memoryDirPath(mainProfileDir)));
-      assert.ok(autoMem1.includes("Your MEMORY.md is currently empty."));
+      assert.match(turn1.sections["memory_index"] ?? "", /Your MEMORY\.md is currently empty\./u);
       assert.ok(existsSync(memoryDirPath(mainProfileDir)));
       assert.equal(statSync(memoryDirPath(mainProfileDir)).mode % 0o1000, 0o700);
 
       const turn2 = await mainProbe.fireBeforeAgentStart();
-      assert.equal(
-        turn2.sections["auto_memory"],
-        autoMem1,
+      assert.deepEqual(
+        turn2.sections,
+        turn1.sections,
         "unchanged MEMORY.md must produce byte-for-byte identical prompt for cache stability",
       );
 
@@ -345,7 +345,8 @@ void test("Auto Memory injects only for the main chat, stays prompt-cache stable
         { mode: 0o600 },
       );
       const turn3 = await mainProbe.fireBeforeAgentStart();
-      const autoMem3 = turn3.sections["auto_memory"];
+      assert.equal(turn3.sections["auto_memory"], autoMem1);
+      const autoMem3 = turn3.sections["memory_index"];
       assert.ok(autoMem3 !== undefined);
       assert.ok(autoMem3.includes("feedback_testing.md"));
       assert.ok(!autoMem3.includes("currently empty"));
@@ -358,7 +359,7 @@ void test("Auto Memory injects only for the main chat, stays prompt-cache stable
       writeFileSync(memoryIndexPath(mainProfileDir), hugeLines, { mode: 0o600 });
 
       const turn4 = await mainProbe.fireBeforeAgentStart();
-      const autoMem4 = turn4.sections["auto_memory"];
+      const autoMem4 = turn4.sections["memory_index"];
       assert.ok(autoMem4 !== undefined);
       assert.ok(autoMem4.includes("WARNING: MEMORY.md is 225 lines /"));
       assert.ok(!autoMem4.includes("entry_224.md"));
@@ -379,6 +380,7 @@ void test("Auto Memory injects only for the main chat, stays prompt-cache stable
     try {
       const workTurn = await workProbe.fireBeforeAgentStart();
       assert.equal(workTurn.sections["auto_memory"], undefined);
+      assert.equal(workTurn.sections["memory_index"], undefined);
       assert.equal(existsSync(memoryDirPath(workProfileDir)), false);
     } finally {
       await workProbe.shutdown();

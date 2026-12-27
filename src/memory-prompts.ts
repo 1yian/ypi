@@ -174,7 +174,7 @@ function formatMemoryIndexContent(rawContent: string | undefined): string {
   return `${body.trimEnd()}\n\nWARNING: ${MEMORY_INDEX_NAME} is ${lineCount} lines / ${byteCount} bytes (max ${MEMORY_INDEX_MAX_LINES} lines / 25KB). Only the first portion was loaded. Move detailed content into separate topic files and keep ${MEMORY_INDEX_NAME} as a concise index.`;
 }
 
-export function buildAutoMemoryPrompt(memoryDir: string, indexContent: string | undefined): string {
+export function buildAutoMemoryPrompt(memoryDir: string): string {
   const instructions = [
     `As you work, consult your memory files to build on previous experience. When you encounter a mistake that seems like it could be common, check your Auto Memory for relevant notes - and if nothing is written yet, record what you learned.`,
     "",
@@ -195,11 +195,11 @@ export function buildAutoMemoryPrompt(memoryDir: string, indexContent: string | 
     `You have a persistent, file-based memory system at \`${memoryDir}\`. This directory already exists - write to it directly with your file tools (do not run \`mkdir\` or check for its existence).`,
     "",
     instructions,
-    "",
-    `## ${MEMORY_INDEX_NAME}`,
-    "",
-    formatMemoryIndexContent(indexContent),
   ].join("\n");
+}
+
+export function buildMemoryIndexPrompt(indexContent: string | undefined): string {
+  return `## ${MEMORY_INDEX_NAME}\n\n${formatMemoryIndexContent(indexContent)}`;
 }
 
 export function buildDreamPrompt(params: DreamPromptParams): string {

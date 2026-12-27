@@ -633,3 +633,54 @@ void test("a fork of a chat whose cache went cold starts compacted, with the las
   assert.equal(rest[0], "noted");
   assert.match(rest[1] ?? "", /You are a fork[^]*Implement this\.$/u);
 });
+
+void test("a memory index change follows the conversation until the next compact, in the chat and its forks", async (t) => {
+  for (const compat of [TAKES_SYSTEM, {}]) {
+    const lab = await setUp(
+      t,
+      (request) => {
+        const asked = lastSaid(request);
+        if (isFork(request)) return "forked";
+        if (asked.endsWith("save a note")) {
+          const index = join(lab.chatDir, "memory", "MEMORY.md");
+          return { name: "bash", args: { command: `echo '- umber finch' > ${index}` } };
+        }
+        if (asked.endsWith("delegate")) {
+          return { name: "bash", args: { command: `${SPAWN} --fork-from main "Do this."` } };
+        }
+        return "noted";
+      },
+      compat,
+    );
+    const messages = ["hello", "save a note", "what now", "delegate"];
+    const run = await lab.ypi("--chat", "main", "-p", ...messages);
+    assert.equal(run.code, 0, run.stderr);
+
+    const first = lab.requests[0] ?? assert.fail();
+    const asking = (text: string) =>
+      lab.requests.find((request) => lastSaid(request).endsWith(text)) ?? assert.fail(text);
+    const after = [asking("what now"), asking("delegate"), asking("Do this.")];
+    assert.ok(isFork(after[2] ?? assert.fail()));
+    for (const request of after) {
+      const updates = request.messages.filter((message) => said(message).includes("umber finch"));
+      const added = updates.filter((message) => message.role === "system");
+      if (compat === TAKES_SYSTEM) {
+        assert.deepEqual(request.system, first.system);
+        assert.equal(added.length, 1);
+        assert.match(said(added[0]), /"memory_index"/u);
+        assert.doesNotMatch(said(added[0]), /How to save memories/u);
+      } else {
+        assert.equal(added.length, 0);
+        const prompt = JSON.stringify(request.system);
+        assert.match(prompt, /umber finch/u);
+        assert.doesNotMatch(prompt, /currently empty/u);
+      }
+    }
+
+    await lab.say("a fresh start");
+    const fresh = lab.requests.at(-1) ?? assert.fail();
+    assert.match(JSON.stringify(fresh.system), /umber finch/u);
+    assert.doesNotMatch(JSON.stringify(fresh.system), /currently empty/u);
+    assert.ok(fresh.messages.every((message) => message.role !== "system" || said(message) === ""));
+  }
+});

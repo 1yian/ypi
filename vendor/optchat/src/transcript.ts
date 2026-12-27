@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { SessionEntry } from '@earendil-works/pi-coding-agent';
-import { getCurrentSystemMessage, type SystemMessage, type UserMessage } from '@earendil-works/pi-ai';
+import { getSystemMessageText, type SystemMessage, type UserMessage } from '@earendil-works/pi-ai';
 import { CAP, cap, flat, isView, type Kind, type Memory } from './memory.ts';
 import { AT_WORK } from './prompts.ts';
 import { record } from './cache.ts';
@@ -221,13 +221,11 @@ export function atWork(runs: readonly { id: string; task: string }[]) {
 /** Keep one completed exchange plus the current run; all other history comes from the view.
  * `status` goes last, after everything cached, so it never moves the cached prefix (see cachePayload). It comes with new input only
  * (the user, a report, a restart note): a call that follows a tool result is the same turn, which already had it. */
-export function buildContext(canonical: AgentMessage[], run: AgentMessage[], view: string, prompt: string,
+export function buildContext(head: SystemMessage, run: AgentMessage[], view: string,
   previous: readonly AgentMessage[] = [], status?: string): AgentMessage[] {
-  const system = getCurrentSystemMessage(canonical);
-  const head: SystemMessage = { role: 'system', content: prompt, toolsAdded: system?.toolsAdded, timestamp: 0 };
   if (!run.some(m => m.role === 'user')) throw new Error('OptChat has no current user message; refusing to send historical context.');
   let injected = false;
-  const messages = [...previous, ...run].filter(m => m.role !== 'system').map(message => {
+  const messages = [...previous, ...run].map(message => {
     if (message.role !== 'user' || injected) return message;
     injected = true;
     // OpenAI joins text blocks with nothing between them, so the user's words start their own paragraph after the view.
@@ -252,6 +250,7 @@ export function splitContext(messages: readonly AgentMessage[]) {
 const IMAGE_CHARS = 4_800;
 /** Characters a message adds to a request: its text, thinking, tool-call arguments and images, as Pi estimates them. Framing is left out. */
 export function messageChars(message: AgentMessage) {
+  if (message.role === 'system') return getSystemMessageText(message).length;
   if (!('content' in message)) return 0;
   const { content } = message;
   if (typeof content === 'string') return content.length;

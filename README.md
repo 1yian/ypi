@@ -108,6 +108,7 @@ Memory is on by default. Every message goes into a zoomable memory, so the model
 
 - **`/compact`** moves the current conversation into memory right away and gives the model a fresh start from it.
 - **Automatic compact:** the same happens on its own at the model's context limit (measured with the provider's own token count, leaving room for one answer), or when the prompt cache expires.
+- **Prompt changes in between** (`AGENTS.md`, the memory index, tools) follow the conversation as a system message holding only the changed section, so the cache survives. The next compact moves them into the prompt. Models that take no system messages mid-conversation get the whole prompt again.
 - **Compactor:** `tier/compact` with `thinking: "low"`, or the chat's own model if there is no `compact` tier.
 - **`/optchat`** shows memory settings, usage, instructions, a memory browser, and imports.
 

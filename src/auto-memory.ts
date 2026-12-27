@@ -1,7 +1,12 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { chatPath, resolveMemoryHome } from "./config.ts";
-import { MAIN_CHAT, buildAutoMemoryPrompt, MEMORY_INDEX_NAME } from "./memory-prompts.ts";
+import {
+  MAIN_CHAT,
+  buildAutoMemoryPrompt,
+  buildMemoryIndexPrompt,
+  MEMORY_INDEX_NAME,
+} from "./memory-prompts.ts";
 
 export function isMainChat(chatName: string | undefined): boolean {
   return chatName === MAIN_CHAT;
@@ -35,12 +40,13 @@ export function readMemoryIndex(chatDir: string): string | undefined {
   }
 }
 
-export function renderAutoMemory(
+export function autoMemorySections(
   chatName: string | undefined,
   chatDir: string,
-): string | undefined {
-  if (!isMainChat(chatName)) return undefined;
-  const dir = ensureMemoryDir(chatDir);
-  const indexContent = readMemoryIndex(chatDir);
-  return buildAutoMemoryPrompt(dir, indexContent);
+): Record<string, string> {
+  if (!isMainChat(chatName)) return {};
+  return {
+    auto_memory: buildAutoMemoryPrompt(ensureMemoryDir(chatDir)),
+    memory_index: buildMemoryIndexPrompt(readMemoryIndex(chatDir)),
+  };
 }

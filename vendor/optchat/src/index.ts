@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { hostname } from 'node:os';
-import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
+import { getCurrentSystemMessage, getSupportedThinkingLevels, getSystemMessageText, type SystemMessage } from '@earendil-works/pi-ai';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { parseSkillBlock, type ExtensionAPI, type ExtensionContext, type ExtensionCommandContext, type SessionEntry, type SessionStartEvent } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
@@ -61,10 +61,6 @@ function inferBase(root: readonly Entry[], branchEntries: readonly { kind: Kind;
   }
   return Math.max(0, root.length - branchEntries.length);
 }
-const toggle = (prompt: string, line: string, on: boolean, after: string) => on === prompt.includes(line) ? prompt : on ? prompt.replace(after, after + line) : prompt.replace(line, '');
-/** A report run while idle reuses the last built prompt, so Previous exchange and Memory search changes since then are applied here. */
-export const promptFor = (prompt: string, { previousExchange, memorySearch }: ChatConfig, viewDoc = VIEW_DOC) =>
-  allowSearch(toggle(toggle(prompt, CONTINUITY, previousExchange, viewDoc), SEARCH_DOC, memorySearch, previousExchange ? viewDoc + CONTINUITY : viewDoc), memorySearch);
 interface Active { name: string; dir: string; config: ChatConfig; memory: Memory; inbox: Inbox; children?: Children; usage: UsageLedger; unlock: () => Promise<void> }
 
 /** OptChat's own version, read from the package.json beside src/ (in the checkout and the npm package alike); none if unreadable. */
@@ -92,7 +88,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
   let logged = 0;
   let turn = 0;
   let view: string | undefined;
-  let prompt = '';
+  let head: SystemMessage | undefined;
   let runStarted = false;
   let compactRequested = false;
   let sessionBase = 0;
@@ -162,7 +158,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
   const sendReport = (report: Report) => {
     const { text, count } = report;
     report.steered = !idle();
-    if (prompt) pi.sendMessage<ReportDetails>({ customType: REPORT_TYPE, content: text, display: true, details: { count } }, { triggerTurn: true, deliverAs: 'steer' });
+    if (head) pi.sendMessage<ReportDetails>({ customType: REPORT_TYPE, content: text, display: true, details: { count } }, { triggerTurn: true, deliverAs: 'steer' });
     else pi.sendUserMessage(text, { deliverAs: 'steer', expandPromptTemplates: false });
   };
   const deliverReport = async (text: string, { once = false, count }: { once?: boolean; count?: number } = {}) => {
@@ -181,7 +177,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
   };
   const estimateIdleContextTokens = (a: Active, ctx: ExtensionContext): number => {
     if (a.memory.root.length === 0) return 0;
-    const sysPrompt = prompt || ctx.getSystemPrompt();
+    const sysPrompt = head ? getSystemMessageText(head) : ctx.getSystemPrompt();
     return Math.ceil((a.memory.render().length + sysPrompt.length) / 4);
   };
   const stop = async () => {
@@ -200,7 +196,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
       await old.memory.close(); await checkpoints;
     } finally {
       await old.memory.close(); await old.unlock(); active = undefined;
-      run = []; capped = 0; previous = []; logged = 0; turn = 0; view = undefined; runStarted = false; compactRequested = false; sessionBase = 0; providerContextTokens = undefined; trailingContextChars = 0; contextTokens = undefined; receipts.clear(); prompt = ''; idle = () => true;
+      run = []; capped = 0; previous = []; logged = 0; turn = 0; view = undefined; runStarted = false; compactRequested = false; sessionBase = 0; providerContextTokens = undefined; trailingContextChars = 0; contextTokens = undefined; receipts.clear(); head = undefined; idle = () => true;
       untitle?.(); untitle = undefined; title.clear(); working = false;
     }
   };
@@ -433,7 +429,6 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
     event.systemPromptOptions.sections.instructions = `${instructions(a.dir)}\n\n${IMPORT_GUIDANCE}`;
     const guarded = capabilities.guardedContextPath;
     refreshContextFiles(event.systemPromptOptions, guarded);
-    prompt = event.systemPrompt;
   });
   const DUPLICATE_REPORT = '(duplicate report, already delivered)';
   pi.on('message_end', async (event, ctx) => {
@@ -550,10 +545,6 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
         viewRebuilt = true;
         flush();
       }
-      // Extensions that run after ours (Pi's built-in MCP adds <mcp_servers>) still change the prompt; send what Pi has now.
-      // A prompt without our preamble (a report run started while Pi was idle) keeps the last one we built.
-      const current = ctx.getSystemPrompt();
-      if (current.startsWith(MASTER.slice(0, 40))) prompt = current;
       // A turn past its budget moves its steps into the view, keeping the task and the last tool call whole (#146).
       const compactLimit = effectiveCompactTokens(ctx);
       const turnBudget = compactLimit !== undefined
@@ -571,8 +562,14 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
         run = refreshedRun(run, refresh, TURN_REFRESHED); logged = run.length; turn = 0; capped = 0; previous = lastExchange(ctx);
         if (subagentsEnabled) ctx.ui.notify(`OptChat moved ${detail} tokens of this turn into memory (${((Date.now() - began) / 1000).toFixed(1)}s).`, 'info');
       }
+      if (viewRebuilt) {
+        head = undefined;
+        run = run.filter(m => m.role !== 'system'); logged = run.length;
+      }
+      head ??= getCurrentSystemMessage(event.messages);
+      if (!head) throw new Error('Pi sent no system prompt.');
       // Built on every call, unlike the view, so it is never out of date; it goes last, after everything cached.
-      const messages = buildContext(event.messages, run, view, promptFor(prompt, a.config, viewDoc), previous, subagentsEnabled && a.children ? atWork(a.children.working) : undefined);
+      const messages = buildContext(head, run, view, previous, subagentsEnabled && a.children ? atWork(a.children.working) : undefined);
       if (viewRebuilt || providerContextTokens === undefined) {
         providerContextTokens = undefined;
         trailingContextChars = 0;

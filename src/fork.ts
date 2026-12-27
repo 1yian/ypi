@@ -2,6 +2,7 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { getCurrentSystemMessage, getSystemMessageText } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
 import { writePrivateFileAtomic } from "./dream-store.ts";
@@ -174,9 +175,11 @@ export function liveMessages({ messages }: Fork): readonly AgentMessage[] {
 
 export function applyForkRules(pi: ExtensionAPI, fork: Fork): void {
   const [prompt] = fork.messages;
-  if (prompt?.role !== "system" || typeof prompt.content !== "string")
+  const currentPrompt = getCurrentSystemMessage([...fork.messages]);
+  if (prompt?.role !== "system" || currentPrompt === undefined)
     throw new Error("The forked chat was saved without its prompt.");
-  const inheritedPrompt = prompt.content;
+  const inheritedPrompt = getSystemMessageText(currentPrompt);
+  const updates = new Set(fork.messages.slice(1).filter((message) => message.role === "system"));
   let instructions = "";
   let turns = 0;
 
@@ -186,14 +189,17 @@ export function applyForkRules(pi: ExtensionAPI, fork: Fork): void {
       ...projectFilesMissingFrom(inheritedPrompt, projectFiles),
       ...(fork.instructions === undefined ? [] : [fork.instructions]),
     ].join("\n\n");
-    const declared = (prompt.toolsAdded ?? []).map((tool) => tool.name);
+    const declared = (currentPrompt.toolsAdded ?? []).map((tool) => tool.name);
     pi.setActiveTools([...new Set([...pi.getActiveTools(), ...declared])]);
   });
 
   pi.on("context_with_system", (event, ctx) => {
-    const conversation = event.messages.filter((message) => message.role !== "system");
+    const conversation = event.messages.filter(
+      (message) => message.role !== "system" || updates.has(message),
+    );
+    const head = conversation.some((message) => message.role === "system") ? prompt : currentPrompt;
     return {
-      messages: [prompt, ...withInstructions(conversation, instructions, ctx.model?.compat)],
+      messages: [head, ...withInstructions(conversation, instructions, ctx.model?.compat)],
     };
   });
 

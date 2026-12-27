@@ -9,7 +9,7 @@ import type {
   SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
-import { isMainChat, renderAutoMemory } from "./auto-memory.ts";
+import { autoMemorySections, isMainChat } from "./auto-memory.ts";
 import {
   CHAT_BINDING,
   ChatNameSchema,
@@ -279,9 +279,8 @@ export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
   });
 
   pi.on("before_agent_start", (event) => {
-    const section = optchatActive ? renderAutoMemory(openChat, mainDir) : undefined;
-    if (section === undefined) delete event.systemPromptOptions.sections["auto_memory"];
-    else event.systemPromptOptions.sections["auto_memory"] = section;
+    if (!optchatActive) return;
+    Object.assign(event.systemPromptOptions.sections, autoMemorySections(openChat, mainDir));
   });
 
   pi.on("session_shutdown", () => {
