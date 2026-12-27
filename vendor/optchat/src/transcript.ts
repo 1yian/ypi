@@ -240,6 +240,14 @@ export function buildContext(canonical: AgentMessage[], run: AgentMessage[], vie
   return [head, ...messages, ...status && messages.at(-1)?.role !== 'toolResult' ? [{ role: 'user' as const, content: [{ type: 'text' as const, text: status }], timestamp: 0 }] : []];
 }
 
+export function splitContext(messages: readonly AgentMessage[]) {
+  const at = messages.findIndex(m => m.role === 'user'), first = messages[at];
+  const [shown, words, ...rest] = first?.role === 'user' && typeof first.content !== 'string' ? first.content : [];
+  if (first?.role !== 'user' || shown?.type !== 'text' || !isView(shown.text)) throw new Error('The saved conversation has no memory view.');
+  const own = words?.type === 'text' ? [{ ...words, text: words.text.replace(/^\n\n/, '') }] : words ? [words] : [];
+  return { view: shown.text, run: messages.with(at, { ...first, content: [...own, ...rest] }) };
+}
+
 /** Pi's own estimate for an image when it decides to compact: 4,800 characters, about 1,200 tokens. */
 const IMAGE_CHARS = 4_800;
 /** Characters a message adds to a request: its text, thinking, tool-call arguments and images, as Pi estimates them. Framing is left out. */

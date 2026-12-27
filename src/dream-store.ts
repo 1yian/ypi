@@ -747,7 +747,7 @@ export function applyDreamStaging(chatDir: string, staging: DreamStaging): Dream
   };
 }
 
-function resolveActiveMemoryDir(chatDir: string): string {
+export function resolveActiveMemoryDir(chatDir: string): string {
   const pointerFile = join(chatDir, "active-memory.json");
   if (!existsSync(pointerFile)) return chatDir;
   const raw: unknown = JSON.parse(readFileSync(pointerFile, "utf8"));

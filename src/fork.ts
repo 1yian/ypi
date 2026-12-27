@@ -3,18 +3,14 @@ import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
 import { z } from "zod";
-import {
-  openReadOnlyOptChatMemory,
-  writePrivateFileAtomic,
-  type ReadOnlyOptChatSnapshot,
-} from "./dream-store.ts";
+import { writePrivateFileAtomic } from "./dream-store.ts";
 
 export const FORK_ENV = "YPI_FORK";
 export const IN_FORK_ENV = "YPI_IN_FORK";
 
-const ZOOM_PAGE = 25_000;
+const FORK_NOTE =
+  "You are a fork of this conversation. Do only the task below, nothing else asked above. Only your final answer goes back.";
 const NO_RESULT = "Forked here; no result.";
 
 const ForkPointSchema = z.object({
@@ -38,7 +34,7 @@ export type ForkPoint = z.infer<typeof ForkPointSchema>;
 export type Fork = z.infer<typeof ForkSchema>;
 
 export function forkTask(task: string): string {
-  return `You are a fork of this conversation. Do only the task below, nothing else asked above. Only your final answer goes back.\n\n${task}`;
+  return `${FORK_NOTE}\n\n${task}`;
 }
 
 function forkPointPath(chatDir: string): string {
@@ -104,29 +100,23 @@ function unanswered(messages: readonly AgentMessage[]): AgentMessage[] {
   );
 }
 
-function declaredTools(messages: readonly AgentMessage[]): string[] {
-  const names = new Set<string>();
-  for (const message of messages) {
-    if (message.role !== "system") continue;
-    for (const tool of message.toolsRemoved ?? []) names.delete(tool.name);
-    for (const tool of message.toolsAdded ?? []) names.add(tool.name);
-  }
-  return [...names];
-}
-
 const TakesSystemMidway = z.looseObject({ supportsMidConvoSystemMessages: z.literal(true) });
 
+function isForkTask(message: AgentMessage): boolean {
+  return message.role === "user" && JSON.stringify(message.content).includes(FORK_NOTE);
+}
+
 function withInstructions(
-  own: readonly AgentMessage[],
-  instructions: string | undefined,
+  messages: readonly AgentMessage[],
+  instructions: string,
   compat: unknown,
 ): readonly AgentMessage[] {
-  const task = own.findIndex((message) => message.role === "user");
-  const asked = own[task];
-  if (instructions === undefined || asked?.role !== "user") return own;
+  const at = messages.findLastIndex((message) => isForkTask(message));
+  const task = messages[at];
+  if (instructions === "" || task === undefined) return messages;
   const role = TakesSystemMidway.safeParse(compat).success ? "system" : "user";
-  const added = { role, content: instructions, timestamp: asked.timestamp } as const;
-  return own.toSpliced(task + 1, 0, added);
+  const added = { role, content: instructions, timestamp: task.timestamp } as const;
+  return messages.toSpliced(at + 1, 0, added);
 }
 
 function canonicalPath(path: string): string {
@@ -158,82 +148,60 @@ function refusal(fork: Fork, tool: string, input: unknown, cwd: string): string 
     : undefined;
 }
 
-const tObject = Type.Object.bind(Type);
-const tInteger = Type.Integer.bind(Type);
-const tOptional = Type.Optional.bind(Type);
-
-const ZoomSchema = tObject({
-  id: tInteger({ minimum: 0 }),
-  n: tOptional(tInteger({ minimum: 1 })),
-  offset: tOptional(tInteger({ minimum: 0 })),
-  limit: tOptional(tInteger({ minimum: 1, maximum: ZOOM_PAGE })),
-});
-const DateSchema = tObject({ id: tInteger({ minimum: 0 }) });
-
-function textResult(text: string) {
-  return { content: [{ type: "text" as const, text }], details: {} };
+function projectFilesMissingFrom(
+  prompt: string,
+  files: readonly { readonly path: string; readonly content: string }[],
+): string[] {
+  return files
+    .filter(({ content }) => !prompt.includes(`\n${content}\n</project_instructions>`))
+    .map(
+      ({ path, content }) =>
+        `<project_instructions path="${path}">\n${content}\n</project_instructions>`,
+    );
 }
 
-function registerRecallTools(pi: ExtensionAPI, chatDir: string): void {
-  let opened: Promise<ReadOnlyOptChatSnapshot> | undefined;
-  const snapshot = () => (opened ??= openReadOnlyOptChatMemory(chatDir));
-  pi.registerTool({
-    name: "zoom",
-    label: "Zoom memory",
-    description: "Open the line id+n of the view; n = 1 gives the message whole.",
-    parameters: ZoomSchema,
-    async execute(_id, args) {
-      const { memory } = await snapshot();
-      return textResult(memory.zoom(args.id, args.n ?? 1, args.offset, args.limit));
-    },
-  });
-  pi.registerTool({
-    name: "date",
-    label: "Memory date",
-    description: "The date and time of message id.",
-    parameters: DateSchema,
-    async execute(_id, args) {
-      const { memory } = await snapshot();
-      return textResult(memory.date(args.id));
-    },
-  });
-}
-
-const CacheModule = z.object({
-  anthropicRequest: z.custom<(model: unknown, payload: unknown) => boolean>(),
-  cachePayload: z.custom<(payload: unknown) => unknown>(),
-});
-
-export async function startFork(pi: ExtensionAPI, path: string): Promise<void> {
-  const fork = ForkSchema.parse(JSON.parse(readFileSync(path, "utf8")));
+export function takeFork(): Fork | undefined {
+  const path = process.env[FORK_ENV];
+  if (path === undefined) return undefined;
   Reflect.deleteProperty(process.env, FORK_ENV);
   process.env[IN_FORK_ENV] = "1";
+  return ForkSchema.parse(JSON.parse(readFileSync(path, "utf8")));
+}
 
-  const { anthropicRequest, cachePayload } = CacheModule.parse(
-    await import(new URL("../vendor/optchat/src/cache.ts", import.meta.url).href),
-  );
-  const inherited = [...fork.messages, ...unanswered(fork.messages)];
+export function liveMessages({ messages }: Fork): readonly AgentMessage[] {
+  return [...messages.slice(1), ...unanswered(messages)];
+}
+
+export function applyForkRules(pi: ExtensionAPI, fork: Fork): void {
+  const [prompt] = fork.messages;
+  if (prompt?.role !== "system" || typeof prompt.content !== "string")
+    throw new Error("The forked chat was saved without its prompt.");
+  const inheritedPrompt = prompt.content;
+  let instructions = "";
   let turns = 0;
 
-  registerRecallTools(pi, fork.chatDir);
-
-  pi.on("before_agent_start", () => {
-    pi.setActiveTools([...new Set([...pi.getActiveTools(), ...declaredTools(inherited)])]);
+  pi.on("before_agent_start", (event) => {
+    const projectFiles = event.systemPromptOptions.contextFiles;
+    instructions = [
+      ...projectFilesMissingFrom(inheritedPrompt, projectFiles),
+      ...(fork.instructions === undefined ? [] : [fork.instructions]),
+    ].join("\n\n");
+    const declared = (prompt.toolsAdded ?? []).map((tool) => tool.name);
+    pi.setActiveTools([...new Set([...pi.getActiveTools(), ...declared])]);
   });
 
   pi.on("context_with_system", (event, ctx) => {
-    const own = event.messages.filter((message) => message.role !== "system");
+    const conversation = event.messages.filter((message) => message.role !== "system");
     return {
-      messages: [...inherited, ...withInstructions(own, fork.instructions, ctx.model?.compat)],
+      messages: [prompt, ...withInstructions(conversation, instructions, ctx.model?.compat)],
     };
   });
 
-  pi.on("before_provider_request", (event, ctx) => {
-    const payload = anthropicRequest(ctx.model, event.payload)
-      ? cachePayload(event.payload)
-      : event.payload;
-    const { success, data } = z.looseObject({ prompt_cache_key: z.string() }).safeParse(payload);
-    return success ? { ...data, prompt_cache_key: fork.session } : payload;
+  pi.on("before_provider_request", (event) => {
+    const { success, data } = z
+      .looseObject({ prompt_cache_key: z.string() })
+      .safeParse(event.payload);
+    return success ? { ...data, prompt_cache_key: fork.session } : event.payload;
   });
 
   pi.on("tool_call", (event, ctx) => {
@@ -245,7 +213,4 @@ export async function startFork(pi: ExtensionAPI, path: string): Promise<void> {
     turns += 1;
     if (fork.maxTurns !== undefined && turns > fork.maxTurns) ctx.abort();
   });
-
-  pi.on("session_before_compact", () => ({ cancel: true }));
-  pi.on("cache_warming_decision", () => ({ action: "stop" }));
 }

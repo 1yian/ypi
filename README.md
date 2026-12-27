@@ -68,7 +68,7 @@ A chat is one thing: its messages, its model, and its memory.
 - **`ypi -c`** continues the latest chat in this folder, and **`ypi -r`** lets you pick one.
 - `/new` and `/fork` inside a named chat start a separate chat without a name. A fork takes a copy of the memory with it. The named chat stays as it was.
 - A chat opens in one window at a time. A second window says who has it and closes.
-- `--chat` also works with `-p`. Workers, dreams, and `ypi -p` without `--chat` never touch a named chat.
+- `--chat` also works with `-p`. Workers, dreams, and `ypi -p` without `--chat` get a memory of their own and never touch a named chat.
 - To give a chat its own model, pick it once inside the chat with `/model`. Your global default stays the same.
 
 A chat you keep for months stays quick to open. When more than about 1000 messages have piled up, ypi draws the latest 300 and leaves the rest in the chat's file and memory. The model never gets the whole file: it gets the memory, your last exchange, and what you say next.
@@ -155,16 +155,16 @@ Run `/calm` inside Pi to toggle zen focus mode (persisted to `~/.pi/agent/ypi-ca
 
 ## Forks
 
-`ypi spawn --fork-from main "Implement this."` starts a worker that is a copy of the `main` chat instead of a blank one. It gets what the chat's model saw at its last reply - the memory view and the live messages - with the same system prompt, tools, model, and thinking level, so its first request reads the chat's prompt cache instead of paying for the context again. It runs in the chat's folder unless `--cwd` says otherwise.
+`ypi spawn --fork-from main "Implement this."` starts a worker that is a copy of the `main` chat instead of a blank one. It gets what the chat's model saw at its last reply - the memory view and the live messages - with the same system prompt, tools, model, and thinking level, so its first request reads the chat's prompt cache instead of paying for the context again. It runs in the chat's folder unless `--cwd` says otherwise. That folder's `AGENTS.md` files come after the conversation, only the ones the chat did not have, so the cached part stays the same.
+
+A fork has a memory of its own, which starts as a snapshot of the chat's. It can `zoom` to anything said before the fork, and it compacts like any chat, keeping its task and rules in full. A fork of a chat whose cache has expired compacts first. The snapshot is deleted when the fork ends.
 
 - The worker already has the whole conversation, so keep the task short.
 - It works while the chat is open and mid-turn, such as when the chat forks itself from a bash command. Tool calls still running in the chat look finished without a result to the fork.
 - It is told it is a fork, to do only its task and not act on anything else in the conversation. Only its final answer comes back.
-- It never writes to the chat: memory is off in the fork, `write` and `edit` refuse the chat's folder, `ypi notify` is refused, and it cannot fork again. `bash` is not sandboxed. `--allow-tools read,bash` refuses every other tool while keeping the tool list, and so the cache, unchanged.
+- It never writes to the chat: `write` and `edit` refuse the chat's folder, `ypi notify` is refused, and it cannot fork again. `bash` is not sandboxed. `--allow-tools read,bash` refuses every other tool while keeping the tool list, and so the cache, unchanged.
 - `--model` changes the model. A different model or provider account cannot reuse the cache. On Anthropic models that set effort per message, a different `--thinking` level keeps it.
 - The chat saves its copy after every reply, in `runs/fork-point.json` in its folder, so a chat can be forked once it has answered a message with this version of ypi.
-
-The prompt cache lasts 5 minutes by default, so a fork of an idle chat writes the whole context to the cache again.
 
 ## Dreams
 

@@ -1,7 +1,8 @@
 import { createInbox } from "./inbox.ts";
-import { FORK_ENV, keepForkPoint, startFork } from "./fork.ts";
+import { applyForkRules, keepForkPoint, liveMessages, takeFork } from "./fork.ts";
 import { constants, cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -24,6 +25,7 @@ import {
   loadDreamState,
   msUntilNextDream,
   readActiveDreamLock,
+  resolveActiveMemoryDir,
 } from "./dream-store.ts";
 import { spawnDreamWorker } from "./dream-worker.ts";
 import { MAIN_CHAT } from "./memory-prompts.ts";
@@ -39,6 +41,7 @@ interface OpenedChat {
 
 interface OptChatCapabilities {
   readonly resolveChat: (event: SessionStartEvent, ctx: ExtensionContext) => OpenedChat;
+  readonly live?: readonly AgentMessage[];
   readonly subagents?: boolean;
   readonly viewBudget?: number;
   readonly transientCustomTypes?: readonly string[];
@@ -64,24 +67,23 @@ function findBinding(ctx: ExtensionContext): Binding | undefined {
   return entry?.type === "custom" ? BindingSchema.safeParse(entry.data).data : undefined;
 }
 
-const COPIED_WITH_A_CHAT = [
-  "main",
-  "tree",
-  "images",
-  "view.json",
-  "memories",
-  "active-memory.json",
-  "config.json",
-  "AGENTS.md",
-];
+const MEMORY_READ_BEFORE_WHAT_IT_NEEDS = ["view.json", "tree", "main", "images"];
 
 function copyMemory(sourceDir: string, targetDir: string): void {
   if (!existsSync(sourceDir)) return;
   mkdirSync(targetDir, { recursive: true, mode: 0o700 });
-  for (const name of COPIED_WITH_A_CHAT) {
-    const from = resolve(sourceDir, name);
+  const memoryDir = resolveActiveMemoryDir(sourceDir);
+  const copied = [
+    ...MEMORY_READ_BEFORE_WHAT_IT_NEEDS.map((name) => resolve(memoryDir, name)),
+    resolve(sourceDir, "config.json"),
+    resolve(sourceDir, "AGENTS.md"),
+  ];
+  for (const from of copied) {
     if (!existsSync(from)) continue;
-    cpSync(from, resolve(targetDir, name), { recursive: true, mode: constants.COPYFILE_FICLONE });
+    cpSync(from, resolve(targetDir, basename(from)), {
+      recursive: true,
+      mode: constants.COPYFILE_FICLONE,
+    });
   }
 }
 
@@ -173,9 +175,7 @@ function createDreamScheduler(memoryHome: string, dreamConfig: ResolvedDreamConf
 }
 
 export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
-  const fork = process.env[FORK_ENV];
-  if (fork !== undefined) return startFork(pi, fork);
-
+  const fork = takeFork();
   const config = loadOptChatConfig();
   if (config === undefined) return;
 
@@ -186,7 +186,7 @@ export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
   const chatsRaw: unknown = await import(chatsUrl);
 
   let openChat: string | undefined;
-  let unsavedChatDir: string | undefined;
+  let temporaryChatDir: string | undefined;
   let namedChatDir: string | undefined;
   let optchatActive = false;
   const dreamScheduler = createDreamScheduler(config.memoryHome, config.dream);
@@ -203,7 +203,15 @@ export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
     type: "string",
   });
 
-  const resolveChat = (event: SessionStartEvent, ctx: ExtensionContext): OpenedChat => {
+  const saveCompactor = (ctx: ExtensionContext, dir: string): void => {
+    const compactor = resolveCompactor(ctx, config);
+    if (compactor === undefined) return;
+    const saved = callExport(chatsRaw, "loadConfig", chatsUrl, [dir]);
+    const next = { ...(isRecord(saved) ? saved : {}), compactor };
+    callExport(chatsRaw, "saveConfig", chatsUrl, [dir, next]);
+  };
+
+  const nameChat = (event: SessionStartEvent, ctx: ExtensionContext) => {
     const session = ctx.sessionManager.getSessionId();
     const own = unnamedChatName(session);
     const bound = findBinding(ctx);
@@ -214,22 +222,21 @@ export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
     if (asked !== undefined && asked !== name) {
       throw new Error(`These messages belong to chat ${name}, not ${asked}.`);
     }
-
-    const dir = chatPath(config.memoryHome, name);
-    if (copied && bound !== undefined) copyMemory(chatPath(config.memoryHome, bound.name), dir);
-    ensureChatDir(chatsRaw, chatsUrl, dir, name);
-    openChat = name;
-    namedChatDir = name === own ? undefined : dir;
-    const unsaved = ctx.sessionManager.getSessionFile() === undefined;
-    unsavedChatDir = unsaved && name === own ? dir : undefined;
     if (bound?.session !== session) pi.appendEntry(CHAT_BINDING, { name, session });
+    const copiedFrom = copied && bound ? chatPath(config.memoryHome, bound.name) : fork?.chatDir;
+    return { name, unnamed: name === own, copied, copiedFrom };
+  };
 
-    const compactor = resolveCompactor(ctx, config);
-    if (compactor !== undefined) {
-      const saved = callExport(chatsRaw, "loadConfig", chatsUrl, [dir]);
-      const next = { ...(isRecord(saved) ? saved : {}), compactor };
-      callExport(chatsRaw, "saveConfig", chatsUrl, [dir, next]);
-    }
+  const resolveChat = (event: SessionStartEvent, ctx: ExtensionContext): OpenedChat => {
+    const { name, unnamed, copied, copiedFrom } = nameChat(event, ctx);
+    const dir = chatPath(config.memoryHome, name);
+    if (copiedFrom !== undefined) copyMemory(copiedFrom, dir);
+    ensureChatDir(chatsRaw, chatsUrl, dir, name);
+    saveCompactor(ctx, dir);
+    const unsaved = unnamed && ctx.sessionManager.getSessionFile() === undefined;
+    openChat = name;
+    namedChatDir = unnamed ? undefined : dir;
+    temporaryChatDir = unsaved || fork !== undefined ? dir : undefined;
     return { name, copied };
   };
 
@@ -238,6 +245,7 @@ export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
   const transientCustomTypes = [...new Set([...config.transientCustomTypes, "ypi-continue"])];
   const capabilities: OptChatCapabilities = {
     resolveChat,
+    ...(fork !== undefined ? { live: liveMessages(fork) } : {}),
     subagents: false,
     ...(config.viewBudget !== undefined ? { viewBudget: config.viewBudget } : {}),
     ...(config.compactTokens !== undefined ? { compactTokens: config.compactTokens } : {}),
@@ -245,9 +253,12 @@ export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
     transientCustomTypes,
   };
   await Promise.resolve(callExport(optchatRaw, "default", optchatUrl, [pi, capabilities]));
-  keepForkPoint(pi, () =>
-    optchatActive && openChat !== undefined ? chatPath(config.memoryHome, openChat) : undefined,
-  );
+  if (fork !== undefined) applyForkRules(pi, fork);
+  else {
+    keepForkPoint(pi, () =>
+      optchatActive && openChat !== undefined ? chatPath(config.memoryHome, openChat) : undefined,
+    );
+  }
 
   const mainDir = chatPath(config.memoryHome, MAIN_CHAT);
 
@@ -279,12 +290,12 @@ export default async function ypiOptChat(pi: ExtensionAPI): Promise<void> {
     optchatActive = false;
     openChat = undefined;
     namedChatDir = undefined;
-    if (unsavedChatDir === undefined) return;
+    if (temporaryChatDir === undefined) return;
     try {
-      rmSync(unsavedChatDir, { recursive: true, force: true });
+      rmSync(temporaryChatDir, { recursive: true, force: true });
     } catch {
       return;
     }
-    unsavedChatDir = undefined;
+    temporaryChatDir = undefined;
   });
 }

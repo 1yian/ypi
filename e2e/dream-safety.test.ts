@@ -26,7 +26,7 @@ const FunctionSchema = z.object({ name: z.string(), description: z.string() });
 const ToolSchema = z.object({ function: FunctionSchema });
 const RequestSchema = z.object({
   messages: z.array(MessageSchema),
-  tools: z.array(ToolSchema),
+  tools: z.array(ToolSchema).default([]),
 });
 
 type ModelRequest = z.infer<typeof RequestSchema>;
@@ -132,7 +132,7 @@ async function serveModel(
     request.on("end", () => {
       const parsed = RequestSchema.parse(JSON.parse(body));
       const asked = JSON.stringify(parsed.messages);
-      if (!asked.includes("You are a fork")) {
+      if (parsed.tools.length === 0 || !asked.includes("You are a fork")) {
         response.writeHead(200, { "content-type": "text/event-stream" });
         response.end(
           `${streamChunk({ role: "assistant", content: "noted" }, null)}${streamChunk({}, "stop")}data: [DONE]\n\n`,

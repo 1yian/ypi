@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
   existsSync,
@@ -14,6 +15,7 @@ import {
 } from "node:fs";
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import { z } from "zod";
 
@@ -86,7 +88,7 @@ function withoutMarks(value: unknown): unknown {
 
 const TAKES_SYSTEM = { supportsMidConvoSystemMessages: true };
 
-const usable = (id: string, compat: object) => ({
+const usable = (id: string, compat: object, model: object) => ({
   id,
   name: id,
   reasoning: true,
@@ -94,7 +96,16 @@ const usable = (id: string, compat: object) => ({
   maxTokens: 8000,
   input: ["text"],
   compat: { supportsMidConvoEffort: true, forceAdaptiveThinking: true, ...compat },
+  ...model,
 });
+
+const fingerprints = (dir: string): Record<string, string> =>
+  Object.fromEntries(
+    readdirSync(dir, { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) => join(entry.parentPath, entry.name))
+      .map((path) => [path, createHash("sha256").update(readFileSync(path)).digest("hex")]),
+  );
 
 const markedText = (request: ModelRequest): string[] =>
   request.messages.flatMap((message) =>
@@ -151,7 +162,12 @@ function sse(request: ModelRequest, reply: Call | string, id: number): string {
     .join("");
 }
 
-async function setUp(t: TestContext, script: Script, compat: object = {}) {
+async function setUp(
+  t: TestContext,
+  script: Script,
+  compat: object = {},
+  { model = {}, memory = {} }: { model?: object; memory?: object } = {},
+) {
   const requests: ModelRequest[] = [];
   const server = createServer((request, response) => {
     let body = "";
@@ -161,9 +177,10 @@ async function setUp(t: TestContext, script: Script, compat: object = {}) {
     });
     request.on("end", () => {
       const parsed = RequestSchema.parse(JSON.parse(body));
-      requests.push(parsed);
+      const summarizing = parsed.tools.length === 0;
+      if (!summarizing) requests.push(parsed);
       response.writeHead(200, { "content-type": "text/event-stream" });
-      response.end(sse(parsed, script(parsed), requests.length));
+      response.end(sse(parsed, summarizing ? "a summary" : script(parsed), requests.length));
     });
   });
   server.listen(0, "127.0.0.1");
@@ -189,7 +206,7 @@ async function setUp(t: TestContext, script: Script, compat: object = {}) {
           baseUrl: `http://127.0.0.1:${address.port}`,
           apiKey: "x",
           api: "anthropic-messages",
-          models: [usable("usual", compat), usable("other", compat)],
+          models: [usable("usual", { ...compat }, model), usable("other", { ...compat }, model)],
         },
       },
     }),
@@ -202,7 +219,7 @@ async function setUp(t: TestContext, script: Script, compat: object = {}) {
       defaultThinkingLevel: "medium",
     }),
   );
-  writeFileSync(join(agentDir, "optchat.json"), JSON.stringify({ memoryHome }));
+  writeFileSync(join(agentDir, "optchat.json"), JSON.stringify({ memoryHome, ...memory }));
   const env: NodeJS.ProcessEnv = {
     PATH: process.env["PATH"],
     HOME: dir,
@@ -240,7 +257,8 @@ async function setUp(t: TestContext, script: Script, compat: object = {}) {
     assert.equal(turn.code, 0, turn.stderr);
     return turn.stdout;
   };
-  return { dir, chatDir, requests, ypi, say, memoryLog };
+  const chats = () => readdirSync(join(memoryHome, "profiles")).toSorted();
+  return { dir, chatDir, chats, requests, ypi, say, memoryLog };
 }
 
 void test("a chat forks itself mid-turn, sharing its cached prefix and writing nothing to it", async (t) => {
@@ -531,4 +549,87 @@ void test("a fork's standing rules follow the conversation as a system message w
     }
     assert.equal(at(second, "amber heron"), at(first, "amber heron"));
   }
+});
+
+const page = (step: number): Call => ({
+  name: "bash",
+  args: { command: `echo page-${step}-start; head -c 12000 /dev/zero | tr '\\0' x` },
+});
+
+void test("forks and blank workers compact into a memory of their own and finish the task", async (t) => {
+  let answered = 0;
+  const lab = await setUp(
+    t,
+    (request) => {
+      if (!everything(request).includes("Read all eight pages")) return "noted";
+      answered += 1;
+      if (answered <= 8) return page(answered);
+      return answered === 9 ? { name: "zoom", args: { id: 0 } } : "read all eight";
+    },
+    TAKES_SYSTEM,
+    { memory: { compactTokens: 12_000 } },
+  );
+  writeFileSync(join(lab.dir, "AGENTS.md"), "Shared rule: grey badger.\n");
+  await lab.say("remember the violet teapot");
+  writeFileSync(join(lab.dir, "rules.md"), "Look, never touch: amber heron.\n");
+  const project = join(lab.dir, "project");
+  mkdirSync(project);
+  writeFileSync(join(project, "AGENTS.md"), "Project rule: teal otter.\n");
+  const source = fingerprints(lab.chatDir);
+
+  for (const [args, firstMessage] of [
+    [
+      ["--fork-from", "main", "--system", "rules.md", "--cwd", "project"],
+      "remember the violet teapot",
+    ],
+    [["--name", "blank"], "Read all eight pages"],
+  ] as const) {
+    answered = 0;
+    const earlier = lab.requests.length;
+    const worker = await lab.ypi("spawn", ...args, "Read all eight pages.");
+
+    assert.equal(worker.code, 0, worker.stderr);
+    assert.equal(worker.stdout.trim(), "read all eight");
+    const requests = lab.requests.slice(earlier);
+    const last = requests.at(-1) ?? assert.fail();
+    assert.match(everything(requests[1] ?? assert.fail()), /page-1-start\\nx/u);
+    assert.doesNotMatch(everything(last), /page-1-start\\nx/u);
+    assert.match(everything(last), /a summary/u);
+    assert.ok(Math.max(...requests.map((request) => everything(request).length)) < 70_000);
+    assert.ok(requests.every((request) => everything(request).includes("Read all eight pages.")));
+    assert.match(toolResults(last), new RegExp(`0\\+1\\|user: .*${firstMessage}`, "u"));
+    if (firstMessage.startsWith("Read")) continue;
+    assert.ok(requests.every((request) => isFork(request)));
+    const [parent] = lab.requests;
+    assert.match(JSON.stringify(parent?.system), /Shared rule: grey badger/u);
+    for (const request of requests) {
+      assert.deepEqual(request.system, parent?.system);
+      const added = request.messages.filter((message) => said(message).includes("amber heron"));
+      assert.deepEqual(
+        added.map((message) => message.role),
+        ["system"],
+      );
+      assert.match(said(added[0]), /project\/AGENTS\.md">\nProject rule: teal otter\./u);
+      assert.doesNotMatch(everything(request), /grey badger/u);
+    }
+    assert.deepEqual(lab.chats(), ["main"]);
+  }
+  assert.deepEqual(fingerprints(lab.chatDir), source);
+});
+
+void test("a fork of a chat whose cache went cold starts compacted, with the last exchange whole", async (t) => {
+  const lab = await setUp(t, () => "noted", {}, { model: { promptCache: { short: 2, long: 2 } } });
+  await lab.say("first, a long talk about herons");
+  await lab.say("ship on friday");
+  await delay(2500);
+
+  const forked = await lab.ypi("spawn", "--fork-from", "main", "Implement this.");
+
+  assert.equal(forked.code, 0, forked.stderr);
+  const request = lab.requests.at(-1) ?? assert.fail();
+  assert.deepEqual(request.system, lab.requests[0]?.system);
+  const [view = "", ...rest] = conversation(request).map((message) => said(message));
+  assert.match(view, /<chat>[^]*talk about herons[^]*talk: noted[^]*ship on friday$/u);
+  assert.equal(rest[0], "noted");
+  assert.match(rest[1] ?? "", /You are a fork[^]*Implement this\.$/u);
 });

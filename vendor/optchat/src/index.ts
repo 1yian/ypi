@@ -13,7 +13,7 @@ import { chatPath, holdChat, instructions, isWindows, loadConfig, saveConfig, ty
 import { allowSearch, CONTINUITY, IMPORT_GUIDANCE, MASTER, MASTER_NO_SUBAGENTS, modelsHint, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC, VIEW_DOC_NO_SUBAGENTS } from './prompts.ts';
 import { anthropicRequest, cachePayload, record } from './cache.ts';
 import { saveImages } from './images.ts';
-import { asUser, boundedMessage, atWork, branchMemoryEntries, buildContext, chars, logMessage, messageChars, previousExchange, refreshedRun, refreshBudget, refreshFraction, refreshPoint, reportReceipt, REPORT_RECEIPT, REPORT_TYPE, RUN_BOUNDARY, textContent, typedText } from './transcript.ts';
+import { asUser, boundedMessage, atWork, branchMemoryEntries, buildContext, chars, logMessage, messageChars, previousExchange, refreshedRun, refreshBudget, refreshFraction, refreshPoint, reportReceipt, REPORT_RECEIPT, REPORT_TYPE, RUN_BOUNDARY, splitContext, textContent, typedText } from './transcript.ts';
 import { registerReportRenderer, type ReportDetails } from './report-message.ts';
 import { memoryTools, result, searchTool } from './tools.ts';
 import { Children, loadedBuiltins, modelsTool, refreshContextFiles, TASKS } from './agents.ts';
@@ -77,7 +77,7 @@ export const version = ((): string | undefined => {
 const brand = version ? `OptChat v${version}` : 'OptChat';
 
 const ANSWER_ROOM = 32_768;
-export interface OptChatCapabilities { resolveChat: (event: SessionStartEvent, ctx: ExtensionContext) => { name: string; copied: boolean }; guardedContextPath?: string; subagents?: boolean; viewBudget?: number; transientCustomTypes?: readonly string[]; compactTokens?: number; compactOnColdCache?: boolean }
+export interface OptChatCapabilities { resolveChat: (event: SessionStartEvent, ctx: ExtensionContext) => { name: string; copied: boolean }; live?: readonly AgentMessage[]; guardedContextPath?: string; subagents?: boolean; viewBudget?: number; transientCustomTypes?: readonly string[]; compactTokens?: number; compactOnColdCache?: boolean }
 
 export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilities) {
   const subagentsEnabled = capabilities.subagents !== false;
@@ -88,6 +88,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
   let run: AgentMessage[] = [];
   let capped = 0;
   let previous: AgentMessage[] = [];
+  let inherited: SessionEntry[] = [];
   let logged = 0;
   let turn = 0;
   let view: string | undefined;
@@ -302,6 +303,15 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
     emitContext(estimateIdleContextTokens(a, ctx));
   };
 
+  const resume = (live: readonly AgentMessage[]) => {
+    ({ view, run } = splitContext(live));
+    logged = run.length;
+    inherited = run.map(message => ({ type: 'message', id: '', parentId: null, timestamp: '', message }));
+    const last = run.findLast(m => m.role === 'assistant');
+    if (last?.usage.totalTokens) emitContext(providerContextTokens = last.usage.totalTokens);
+  };
+  const history = (ctx: ExtensionContext) => [...inherited, ...ctx.sessionManager.getBranch()];
+
   pi.on('session_start', async (event, ctx) => {
     stopping = false;
     try {
@@ -312,6 +322,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
       sessionBase = Math.min(anchor ?? inferBase(memory.root, branchMemoryEntries(branch, capabilities.transientCustomTypes)), memory.root.length);
       if (copied) await syncMemoryToBranch(ctx);
       if (copied || anchor === undefined) saveAnchor();
+      if (capabilities.live) resume(capabilities.live);
     } catch (error) {
       if (active) await stop().catch(() => {});
       const reason = fault = errorText(error);
@@ -371,7 +382,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
     return { action: 'continue' };
   });
   const sentReplies = (ctx: ExtensionContext) =>
-    ctx.sessionManager.getBranch().flatMap(e => e.type === 'message' && e.message.role === 'assistant' && e.message.usage.totalTokens > 0 ? [e.message] : []);
+    history(ctx).flatMap(e => e.type === 'message' && e.message.role === 'assistant' && e.message.usage.totalTokens > 0 ? [e.message] : []);
   const cachedModel = (ctx: ExtensionContext): ExtensionContext['model'] => {
     if (ctx.model?.api !== 'pi-virtual') return ctx.model;
     const last = sentReplies(ctx).at(-1);
@@ -394,7 +405,7 @@ export default function optchat(pi: ExtensionAPI, capabilities: OptChatCapabilit
   const charsPerToken = () => usedTokens() > 0 ? Math.min(4, ((view?.length ?? 0) + chars(run)) / usedTokens()) : 4;
   const lastExchange = (ctx: ExtensionContext) => {
     const config = active?.config;
-    return config?.previousExchange ? previousExchange(ctx.sessionManager.getBranch(), config.previousExchangeKB * 1000) : [];
+    return config?.previousExchange ? previousExchange(history(ctx), config.previousExchangeKB * 1000) : [];
   };
   const startRun = (ctx: ExtensionContext) => {
     flush(); runStarted = true;
