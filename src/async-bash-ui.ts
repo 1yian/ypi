@@ -12,6 +12,7 @@ import {
   type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import type { BackgroundReason, TaskSnapshot } from "./async-bash-manager.ts";
+import { describeRepeat, formatMoment, nextFire, type ScheduleEntry } from "./schedule.ts";
 import {
   describeCommand,
   fit,
@@ -229,27 +230,41 @@ export function taskName(task: TaskSnapshot): string {
 
 export interface WidgetStateProvider {
   readonly listTasks: () => readonly TaskSnapshot[];
+  readonly listScheduled: () => readonly ScheduleEntry[];
   readonly isSelected?: () => boolean;
   readonly onOpenTasks?: () => void;
 }
 
-function renderTaskChips(
-  tasks: readonly TaskSnapshot[],
+const SCHEDULED_GLYPH = "◷";
+const MAX_NAME_COLUMN = 28;
+
+function untilNext(entry: ScheduleEntry, now: number): string {
+  const wait = nextFire(entry.when, new Date(now)).getTime() - now;
+  return `in ${shortDuration(Math.max(0, wait))}`;
+}
+
+interface Chip {
+  readonly glyph: string;
+  readonly name: string;
+  readonly time: string;
+}
+
+function renderChips(
+  chips: readonly Chip[],
   selected: boolean,
   theme: Theme,
   width: number,
 ): string {
-  const now = Date.now();
-  const share = Math.floor(width / Math.min(3, tasks.length)) - 12;
+  const share = Math.floor(width / Math.min(3, chips.length)) - 12;
   const nameWidth = Math.max(12, Math.min(40, share));
   let line = "";
-  for (const [index, task] of tasks.entries()) {
-    const name = theme.fg(selected ? "text" : "muted", fit(taskName(task), nameWidth));
-    const runtime = theme.fg("dim", shortDuration(now - task.startedAt));
-    const chip = `${theme.fg("accent", spinnerFrame(now))} ${name} ${runtime}`;
-    const next = line.length > 0 ? `${line}   ${chip}` : chip;
-    const left = tasks.length - index - 1;
-    if (visibleWidth(next) > width - (left > 0 ? 5 : 0)) {
+  for (const [index, chip] of chips.entries()) {
+    const name = theme.fg(selected ? "text" : "muted", fit(chip.name, nameWidth));
+    const text = `${chip.glyph} ${name} ${theme.fg("dim", chip.time)}`;
+    const next = line.length > 0 ? `${line}   ${text}` : text;
+    const left = chips.length - index - 1;
+    const room = width - (left > 0 ? 2 + String(left).length : 0);
+    if (visibleWidth(next) > room && line.length > 0) {
       return `${line} ${theme.fg("dim", `+${left + 1}`)}`;
     }
     line = next;
@@ -280,11 +295,26 @@ export function createTasksStatusWidget(
       return { handled: true };
     },
     render(width: number): string[] {
-      const running = provider.listTasks().filter((task) => belongsInTasksBar(task));
-      if (width <= 0 || running.length === 0) return [];
+      const now = Date.now();
+      const chipList: readonly Chip[] = [
+        ...provider
+          .listTasks()
+          .filter((task) => belongsInTasksBar(task))
+          .map((task) => ({
+            glyph: theme.fg("accent", spinnerFrame(now)),
+            name: taskName(task),
+            time: shortDuration(now - task.startedAt),
+          })),
+        ...provider.listScheduled().map((entry) => ({
+          glyph: theme.fg("mdLink", SCHEDULED_GLYPH),
+          name: entry.name,
+          time: untilNext(entry, now),
+        })),
+      ];
+      if (width <= 0 || chipList.length === 0) return [];
       const selected = provider.isSelected?.() === true;
       const inner = Math.max(1, width - 4);
-      const chips = renderTaskChips(running, selected, theme, inner);
+      const chips = renderChips(chipList, selected, theme, inner);
       if (!selected) return [`  ${chips}`];
       return [` ${theme.bg("selectedBg", ` ${spread(chips, theme.fg("dim", "⏎"), inner)} `)}`];
     },
@@ -331,10 +361,19 @@ function wrapOutputLines(
 
 export interface TasksPanelOptions {
   readonly listTasks: () => readonly TaskSnapshot[];
+  readonly listScheduled: () => readonly ScheduleEntry[];
+  readonly removeScheduled: (name: string) => void;
   readonly stopTask: (id: string) => TaskSnapshot;
   readonly getLiveOutput?: (id: string) => TaskLiveOutput | undefined;
   readonly subscribeOutput?: (listener: (taskId: string) => void) => () => void;
 }
+
+type PanelItem =
+  | { readonly id: string; readonly task: TaskSnapshot; readonly entry?: undefined }
+  | { readonly id: string; readonly task?: undefined; readonly entry: ScheduleEntry };
+
+const canRemove = (item: PanelItem | undefined): boolean =>
+  item !== undefined && (item.entry !== undefined || item.task.status === "running");
 
 interface PanelContent {
   readonly header: string;
@@ -348,6 +387,8 @@ class TasksPanel implements Component {
 
   private readonly listTasks: () => readonly TaskSnapshot[];
   private readonly stopTask: (id: string) => TaskSnapshot;
+  private readonly listScheduled: () => readonly ScheduleEntry[];
+  private readonly removeScheduled: (name: string) => void;
   private readonly getLiveOutput: ((id: string) => TaskLiveOutput | undefined) | undefined;
   private readonly unsubscribeOutput: (() => void) | undefined;
   private readonly tui: TUI;
@@ -376,12 +417,14 @@ class TasksPanel implements Component {
   public constructor(options: TasksPanelOptions, tui: TUI, theme: Theme, done: () => void) {
     this.listTasks = options.listTasks;
     this.stopTask = options.stopTask;
+    this.listScheduled = options.listScheduled;
+    this.removeScheduled = options.removeScheduled;
     this.getLiveOutput = options.getLiveOutput;
     this.tui = tui;
     this.theme = theme;
     this.done = done;
 
-    const initial = this.tasks();
+    const initial = this.items();
     this.selectedId = initial[0]?.id;
 
     this.unsubscribeOutput = options.subscribeOutput?.((taskId) => {
@@ -433,24 +476,28 @@ class TasksPanel implements Component {
     }
   }
 
-  private tasks(): readonly TaskSnapshot[] {
-    return this.listTasks().filter((t) => t.mode === "background");
+  private items(): readonly PanelItem[] {
+    return [
+      ...this.listTasks()
+        .filter((task) => task.mode === "background")
+        .map((task) => ({ id: task.id, task })),
+      ...this.listScheduled().map((entry) => ({ id: `schedule:${entry.name}`, entry })),
+    ];
   }
 
-  private resolveSelected(tasks: readonly TaskSnapshot[]): {
+  private resolveSelected(items: readonly PanelItem[]): {
     readonly index: number;
-    readonly task: TaskSnapshot | undefined;
+    readonly item: PanelItem | undefined;
   } {
-    if (tasks.length === 0) {
+    if (items.length === 0) {
       this.selectedId = undefined;
-      return { index: -1, task: undefined };
+      return { index: -1, item: undefined };
     }
-    const found =
-      this.selectedId !== undefined ? tasks.findIndex((t) => t.id === this.selectedId) : -1;
+    const found = items.findIndex((item) => item.id === this.selectedId);
     const index = Math.max(found, 0);
-    const task = tasks[index];
-    this.selectedId = task?.id;
-    return { index, task };
+    const item = items[index];
+    this.selectedId = item?.id;
+    return { index, item };
   }
 
   private readCachedOutput(task: TaskSnapshot): {
@@ -466,11 +513,11 @@ class TasksPanel implements Component {
   }
 
   private moveSelection(delta: number): void {
-    const tasks = this.tasks();
-    if (tasks.length === 0) return;
-    const { index } = this.resolveSelected(tasks);
-    const next = Math.max(0, Math.min(tasks.length - 1, index + delta));
-    const target = tasks[next];
+    const items = this.items();
+    if (items.length === 0) return;
+    const { index } = this.resolveSelected(items);
+    const next = Math.max(0, Math.min(items.length - 1, index + delta));
+    const target = items[next];
     if (target !== undefined) {
       this.selectedId = target.id;
       this.confirmStopId = undefined;
@@ -484,27 +531,36 @@ class TasksPanel implements Component {
     this.view = "detail";
     this.confirmStopId = undefined;
     this.notice = undefined;
-    this.followTail = true;
+    this.followTail = this.resolveSelected(this.items()).item?.entry === undefined;
     this.scrollTop = 0;
     this.cachedLog = undefined;
     this.tui.requestRender();
   }
 
-  private handleStopKey(task: TaskSnapshot | undefined): void {
-    if (task === undefined || task.status !== "running") return;
-    if (this.confirmStopId === task.id) {
+  private handleStopKey(item: PanelItem | undefined): void {
+    if (item === undefined || !canRemove(item)) return;
+    if (this.confirmStopId === item.id) {
       try {
-        this.stopTask(task.id);
-        this.notice = `Stopped task ${task.id}.`;
+        this.notice = this.remove(item);
       } catch (error) {
         this.notice = error instanceof Error ? error.message : String(error);
       }
       this.confirmStopId = undefined;
     } else {
-      this.confirmStopId = task.id;
+      this.confirmStopId = item.id;
       this.notice = undefined;
     }
     this.tui.requestRender();
+  }
+
+  private remove(item: PanelItem): string {
+    if (item.entry === undefined) {
+      this.stopTask(item.task.id);
+      return `Stopped task ${item.task.id}.`;
+    }
+    this.removeScheduled(item.entry.name);
+    this.view = "list";
+    return `Removed ${item.entry.name}.`;
   }
 
   private scrollDetail(delta: number): void {
@@ -516,7 +572,7 @@ class TasksPanel implements Component {
     this.tui.requestRender();
   }
 
-  private handleDetailInput(data: string, task: TaskSnapshot | undefined): void {
+  private handleDetailInput(data: string, item: PanelItem | undefined): void {
     if (matchesKey(data, "escape")) {
       if (this.confirmStopId !== undefined) {
         this.confirmStopId = undefined;
@@ -539,7 +595,7 @@ class TasksPanel implements Component {
       return;
     }
     if (matchesKey(data, "k") || matchesKey(data, "x")) {
-      this.handleStopKey(task);
+      this.handleStopKey(item);
       return;
     }
     if (matchesKey(data, "up")) {
@@ -562,8 +618,8 @@ class TasksPanel implements Component {
 
   private handleListInput(
     data: string,
-    tasks: readonly TaskSnapshot[],
-    task: TaskSnapshot | undefined,
+    items: readonly PanelItem[],
+    item: PanelItem | undefined,
   ): void {
     if (matchesKey(data, "escape")) {
       if (this.confirmStopId !== undefined) {
@@ -587,13 +643,13 @@ class TasksPanel implements Component {
     } else if (matchesKey(data, "pageDown")) {
       this.moveSelection(MAX_LIST_VISIBLE);
     } else if (matchesKey(data, "home")) {
-      this.moveSelection(-tasks.length);
+      this.moveSelection(-items.length);
     } else if (matchesKey(data, "end")) {
-      this.moveSelection(tasks.length);
-    } else if ((matchesKey(data, "return") || matchesKey(data, "space")) && task !== undefined) {
+      this.moveSelection(items.length);
+    } else if ((matchesKey(data, "return") || matchesKey(data, "space")) && item !== undefined) {
       this.openDetail();
     } else if (matchesKey(data, "k") || matchesKey(data, "x")) {
-      this.handleStopKey(task);
+      this.handleStopKey(item);
     }
   }
 
@@ -602,13 +658,13 @@ class TasksPanel implements Component {
       this.done();
       return;
     }
-    const tasks = this.tasks();
-    const { task } = this.resolveSelected(tasks);
+    const items = this.items();
+    const { item } = this.resolveSelected(items);
     if (this.view === "detail") {
-      this.handleDetailInput(data, task);
+      this.handleDetailInput(data, item);
       return;
     }
-    this.handleListInput(data, tasks, task);
+    this.handleListInput(data, items, item);
   }
 
   public handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
@@ -641,24 +697,51 @@ class TasksPanel implements Component {
     return { handled: true };
   }
 
-  private renderLivePreview(task: TaskSnapshot, inner: number): string[] {
-    const tail = this.readCachedOutput(task);
-    const wrapped = wrapOutputLines(tail.lines, false, inner, this.theme);
+  private renderRow(item: PanelItem, isSelected: boolean, inner: number, now: number): string {
+    const paint = (text: string): string => this.theme.fg(isSelected ? "text" : "muted", text);
+    let left: string;
+    let right: string;
+    if (item.entry === undefined) {
+      const { task } = item;
+      left = ` ${statusGlyph(task, this.theme)} ${paint(taskName(task))}`;
+      right = formatTaskDuration((task.endedAt ?? now) - task.startedAt);
+    } else {
+      const { entry } = item;
+      const about = this.theme.fg("dim", oneLine(entry.message));
+      const names = this.listScheduled().map((other) => other.name.length);
+      const column = Math.min(MAX_NAME_COLUMN, Math.max(...names));
+      const name = paint(pad(entry.name, column));
+      left = ` ${this.theme.fg("mdLink", SCHEDULED_GLYPH)} ${name}  ${about}`;
+      const at = formatMoment(nextFire(entry.when, new Date(now)), new Date(now));
+      right = `${at} · ${untilNext(entry, now)}`;
+    }
+    const row = spread(left, this.theme.fg("dim", ` ${right} `), inner);
+    return isSelected ? this.theme.bg("selectedBg", pad(row, inner)) : row;
+  }
+
+  private renderPreview(item: PanelItem, inner: number): string[] {
     const rule = this.theme.fg("border", "─".repeat(inner));
-    if (wrapped.length === 0) return ["", rule, this.theme.fg("dim", "…")];
-    return ["", rule, ...wrapped.slice(-LIST_PREVIEW_LINES)];
+    if (item.entry === undefined) {
+      const tail = this.readCachedOutput(item.task);
+      const wrapped = wrapOutputLines(tail.lines, false, inner, this.theme);
+      if (wrapped.length === 0) return ["", rule, this.theme.fg("dim", "…")];
+      return ["", rule, ...wrapped.slice(-LIST_PREVIEW_LINES)];
+    }
+    const wrapped = wrapOutputLines(item.entry.message.split("\n"), false, inner, this.theme);
+    const more = wrapped.length > LIST_PREVIEW_LINES ? [this.theme.fg("dim", "…")] : [];
+    return ["", rule, ...wrapped.slice(0, LIST_PREVIEW_LINES), ...more];
   }
 
   private renderListView(
-    tasks: readonly TaskSnapshot[],
+    items: readonly PanelItem[],
     selectedIndex: number,
-    selected: TaskSnapshot | undefined,
+    selected: PanelItem | undefined,
     inner: number,
     now: number,
   ): PanelContent {
     const header = this.theme.bold(this.theme.fg("accent", "tasks"));
 
-    if (tasks.length === 0) {
+    if (items.length === 0) {
       this.visibleRowIds = [];
       return {
         header,
@@ -676,39 +759,56 @@ class TasksPanel implements Component {
     } else if (selectedIndex >= this.listOffset + visibleRows) {
       this.listOffset = selectedIndex - visibleRows + 1;
     }
-    const maxOffset = Math.max(0, tasks.length - visibleRows);
+    const maxOffset = Math.max(0, items.length - visibleRows);
     this.listOffset = Math.max(0, Math.min(maxOffset, this.listOffset));
 
-    const slice = tasks.slice(this.listOffset, this.listOffset + visibleRows);
-    this.visibleRowIds = slice.map((t) => t.id);
+    const slice = items.slice(this.listOffset, this.listOffset + visibleRows);
+    this.visibleRowIds = slice.map((item) => item.id);
     this.listRowStartY = 2;
 
-    const rows = slice.map((task, idx) => {
-      const isSelected = this.listOffset + idx === selectedIndex;
-      const glyph = statusGlyph(task, this.theme);
-      const runtime = formatTaskDuration((task.endedAt ?? now) - task.startedAt);
-      const right = this.theme.fg("dim", `${runtime} `);
-      const name = this.theme.fg(isSelected ? "text" : "muted", taskName(task));
-      const left = ` ${glyph} ${name}`;
-      const row = spread(left, right, inner);
-      return isSelected ? this.theme.bg("selectedBg", pad(row, inner)) : row;
-    });
-
-    const preview = selected !== undefined ? this.renderLivePreview(selected, inner) : [];
+    const rows = slice.map((item, index) =>
+      this.renderRow(item, this.listOffset + index === selectedIndex, inner, now),
+    );
+    const preview = selected !== undefined ? this.renderPreview(selected, inner) : [];
+    const badge =
+      items.length > visibleRows
+        ? this.theme.fg("dim", `${selectedIndex + 1} of ${items.length}`)
+        : "";
     const footer = this.renderFooterHint(selected, "list");
-    return { header, body: [...rows, ...preview], footer };
+    return { header, badge, body: [...rows, ...preview], footer };
   }
 
-  private renderDetailView(
-    task: TaskSnapshot | undefined,
-    inner: number,
-    now: number,
-  ): PanelContent {
-    if (task === undefined) {
-      this.view = "list";
-      return this.renderListView([], -1, undefined, inner, now);
-    }
+  private renderScheduledView(entry: ScheduleEntry, inner: number, now: number): PanelContent {
+    const room = Math.max(8, inner - 24);
+    const name = this.theme.bold(this.theme.fg("accent", fit(entry.name, room)));
+    const title = `${this.theme.fg("mdLink", SCHEDULED_GLYPH)} ${name}${this.theme.fg("dim", " · scheduled")}`;
+    const at = formatMoment(nextFire(entry.when, new Date(now)), new Date(now));
+    const wrapped = wrapOutputLines(entry.message.split("\n"), false, inner, this.theme);
+    const viewport = Math.max(
+      MIN_VIEWPORT_LINES,
+      Math.min(MAX_VIEWPORT_LINES, this.tui.terminal.rows - 12),
+    );
+    this.lastOutputViewport = viewport;
+    this.lastOutputTotal = wrapped.length;
+    const maxOffset = Math.max(0, wrapped.length - viewport);
+    const start = Math.max(0, Math.min(maxOffset, this.scrollTop));
+    const end = Math.min(wrapped.length, start + viewport);
+    const badge =
+      maxOffset > 0 ? this.theme.fg("dim", `${start + 1}-${end} of ${wrapped.length}`) : "";
+    const meta = [
+      fit(this.theme.fg("muted", `next ${at} · ${untilNext(entry, now)}`), inner),
+      fit(this.theme.fg("dim", describeRepeat(entry.when)), inner),
+      "",
+    ];
+    return {
+      header: title,
+      badge,
+      body: [...meta, ...wrapped.slice(start, end)],
+      footer: this.renderFooterHint({ id: `schedule:${entry.name}`, entry }, "detail"),
+    };
+  }
 
+  private renderDetailView(task: TaskSnapshot, inner: number, now: number): PanelContent {
     const runtime = formatTaskDuration((task.endedAt ?? now) - task.startedAt);
     const state = ` · ${statusText(task)} · ${runtime}`;
     const name = this.theme.fg(
@@ -748,7 +848,7 @@ class TasksPanel implements Component {
     const outputLines =
       wrapped.length === 0 ? [this.theme.fg("dim", "…")] : wrapped.slice(start, end);
 
-    const footer = this.renderFooterHint(task, "detail");
+    const footer = this.renderFooterHint({ id: task.id, task }, "detail");
     return {
       header: title,
       badge,
@@ -757,23 +857,32 @@ class TasksPanel implements Component {
     };
   }
 
-  private renderFooterHint(task: TaskSnapshot | undefined, mode: "list" | "detail"): string {
-    if (this.confirmStopId !== undefined) return this.theme.fg("warning", "k again to stop");
+  private renderFooterHint(item: PanelItem | undefined, mode: "list" | "detail"): string {
+    const scheduled = item?.entry !== undefined;
+    const verb = scheduled ? "remove" : "stop";
+    if (this.confirmStopId !== undefined) return this.theme.fg("warning", `k again to ${verb}`);
     if (this.notice !== undefined) return this.theme.fg("muted", this.notice);
-    const stop = task?.status === "running" ? "k stop  " : "";
-    return mode === "detail" ? `↑↓ scroll  ${stop}← back` : `⏎ output  ${stop}esc`;
+    const stop = canRemove(item) ? `k ${verb}  ` : "";
+    const open = scheduled ? "details" : "output";
+    return mode === "detail" ? `↑↓ scroll  ${stop}← back` : `⏎ ${open}  ${stop}esc`;
+  }
+
+  private renderContent(inner: number, now: number): PanelContent {
+    const items = this.items();
+    const { index, item } = this.resolveSelected(items);
+    if (this.view === "detail" && item !== undefined) {
+      return item.entry === undefined
+        ? this.renderDetailView(item.task, inner, now)
+        : this.renderScheduledView(item.entry, inner, now);
+    }
+    this.view = "list";
+    return this.renderListView(items, index, item, inner, now);
   }
 
   public render(width: number): string[] {
     if (width <= 0) return [];
     const inner = Math.max(1, width - 4);
-    const now = Date.now();
-    const tasks = this.tasks();
-    const { index, task } = this.resolveSelected(tasks);
-    const content =
-      this.view === "detail"
-        ? this.renderDetailView(task, inner, now)
-        : this.renderListView(tasks, index, task, inner, now);
+    const content = this.renderContent(inner, Date.now());
 
     return renderPanel(
       this.theme,

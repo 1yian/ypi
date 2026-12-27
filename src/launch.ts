@@ -205,6 +205,7 @@ export function formatYpiHelp(): string {
     '  ypi spawn --name <name> "task"          Run a worker (a live pane inside Herdr)',
     '  ypi spawn --fork-from main "Implement this."  Run a copy of a chat on a short task',
     '  ypi notify [--from <name>] "message"   Leave a message for the main chat',
+    "  ypi schedule [add | list | remove]  Wake the main chat at a set time, surviving reboots",
     "  ypi recall [view | zoom <id> [n] | date <id>]  Read a chat's memory, changing nothing",
     "",
     "ypi options:",

@@ -155,6 +155,22 @@ Run `/calm` inside Pi to toggle zen focus mode (persisted to `~/.pi/agent/ypi-ca
 - Inside [Herdr](https://herdr.dev), each worker gets a live pane in a `crew` tab, so you can watch it or type to it. The pane closes when the worker finishes. Stopping the `ypi spawn` job, or killing it any other way, ends the worker too. Elsewhere the worker runs without a screen.
 - **`ypi notify --from <name> "message"`** leaves a message for the chat named `main` and wakes it. If that chat is closed, the message arrives when it next opens. Use it from cron, launchd, or any script. When the words are your own, arriving from somewhere else such as a chat app, use `--from-user <channel>` instead: the note then says it is from you and that the reply has to go back through that channel. Your own words reach a busy chat between steps, as if you had typed them, while automated notes wait until it is done.
 
+## Schedule
+
+`ypi schedule` wakes the `main` chat with a message later, once or on a repeat. It is for anything that should happen after the current task has ended, on another day, or after a restart.
+
+```bash
+ypi schedule add tax-day --at "2030-04-15 09:00" "Pay the estimated tax."
+ypi schedule add water --at 07:00 "Water the plants."
+ypi schedule add review --at "mon 09:00" "Review the week."
+ypi schedule list
+ypi schedule remove water
+```
+
+Each entry is its own job in the system's scheduler, a launchd agent on macOS (`com.ypi.schedule.<name>`) and a systemd user timer on Linux (`ypi-schedule-<name>.timer`). The job file is the only record of the entry, and ypi touches no other jobs. Nothing has to stay running: entries survive restarts and reboots, and a time missed while the computer was asleep or off fires when it is back. A one-time entry is removed once it has fired. On Linux, `loginctl enable-linger` keeps timers running while you are logged out.
+
+A firing entry leaves a note with `ypi notify`, so it waits if the chat is closed. The `main` chat shows its entries in the strip below the composer with the time left, and `/tasks` lists them beside background tasks with what each one says and when it fires next. Press Enter for the whole message and `k` twice to remove one.
+
 ## Forks
 
 `ypi spawn --fork-from main "Implement this."` starts a worker that is a copy of the `main` chat instead of a blank one. It gets what the chat's model saw at its last reply - the memory view and the live messages - with the same system prompt, tools, model, and thinking level, so its first request reads the chat's prompt cache instead of paying for the context again. It runs in the chat's folder unless `--cwd` says otherwise. That folder's `AGENTS.md` files come after the conversation, only the ones the chat did not have, so the cached part stays the same.

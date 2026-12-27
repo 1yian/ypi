@@ -32,6 +32,7 @@ import {
   type BackgroundedTaskDetails,
 } from "./async-bash-ui.ts";
 import { NAMED_CHAT_OPENED_EVENT, NamedChatOpenedSchema, type DailyTime } from "./config.ts";
+import { watchSchedules } from "./schedule-watch.ts";
 import { describeCommand, fit, shortDuration } from "./visuals.ts";
 import {
   composeWatchDigest,
@@ -469,10 +470,15 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
     if (manager.hasUnreported()) manager.acknowledge(readChatReports(ctx).reported);
   };
 
+  const schedules = watchSchedules(() => {
+    uiSync.run?.();
+  });
+
   const syncWidget = (): void => {
     if (activeCtx?.hasUI !== true) return;
     const tasks = manager.listTasks();
-    const shouldMount = !panelOpen && tasks.some((t) => belongsInTasksBar(t));
+    const shouldMount =
+      !panelOpen && (schedules.list().length > 0 || tasks.some((t) => belongsInTasksBar(t)));
     if (shouldMount) {
       if (!widgetMounted) {
         widgetMounted = true;
@@ -485,6 +491,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
             const widget = createTasksStatusWidget(
               {
                 listTasks: () => manager.listTasks(),
+                listScheduled: schedules.list,
                 isSelected: () => barSelected,
                 onOpenTasks: () => {
                   if (activeCtx !== undefined) {
@@ -528,7 +535,8 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
     const runningForeground = tasks.filter(
       (t) => t.mode === "foreground" && t.status === "running",
     ).length;
-    const shownInBar = tasks.filter((t) => belongsInTasksBar(t)).length;
+    const scheduled = schedules.list().length;
+    const shownInBar = tasks.filter((t) => belongsInTasksBar(t)).length + scheduled;
     if (shownInBar === 0 && barSelected) {
       barSelected = false;
       pi.events.emit(TASKS_BAR_SELECT_EVENT, { selected: false });
@@ -538,7 +546,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
         runningBackground + waitingNotifications.filter((n) => n.kind === "completion").length,
       shownInBar,
       runningForeground,
-      total: tasks.length,
+      total: tasks.length + scheduled,
     });
 
     syncWidget();
@@ -553,7 +561,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
       pi.events.emit(TASKS_BAR_SELECT_EVENT, { selected: false });
     }
     const tasks = manager.listTasks();
-    if (tasks.length === 0) {
+    if (tasks.length === 0 && schedules.list().length === 0) {
       ctx.ui.notify("No background bash tasks.", "info");
       return;
     }
@@ -566,6 +574,8 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
     try {
       await showTasksPanel(ctx, {
         listTasks: () => manager.listTasks(),
+        listScheduled: schedules.list,
+        removeScheduled: schedules.remove,
         stopTask: (id) => manager.stopTask(id),
         getLiveOutput: (id) => manager.getTaskLiveOutput(id),
         subscribeOutput: (listener) => {
@@ -602,6 +612,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
     promptGuidelines: [
       "You can inspect PI_* environment variables for current model and session details.",
       "Never fire-and-forget long-running work: assume this session runs forever and track every long-running job with a backgrounded bash task (run_in_background: true or auto-backgrounded) that exits when the job completes.",
+      'For something due at a later date or on a repeat, use `ypi schedule add <name> --at <when> "what to do"` instead of a sleeping task: it survives reboots and wakes the main chat (`ypi schedule --help`).',
     ],
     parameters: bashParamsSchema,
     outputSchema: bashOutputSchema,
@@ -761,7 +772,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("tasks", {
-    description: "Inspect and stop background bash tasks",
+    description: "Inspect and stop background bash tasks and scheduled entries",
     handler: async (_args, ctx) => {
       await openTasksPanel(ctx);
     },
@@ -784,6 +795,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
     const reports = opened.hasUI ? readChatReports(activeCtx) : undefined;
     manager.openChat(opened.dir, reports?.reported);
     if (reports === undefined) return;
+    schedules.open(opened.dir);
     watchTheClock({
       time: opened.watchDigestTime,
       sentDay: reports.digestDay,
@@ -849,6 +861,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
   pi.on("session_shutdown", (_event, ctx) => {
     recordReports(ctx);
     stopTheClock();
+    schedules.close();
     stopDelivering();
     waitingNotifications.length = 0;
     outputListeners.clear();

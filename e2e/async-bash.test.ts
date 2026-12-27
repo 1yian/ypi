@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve as resolvePath } from "node:path";
+import { delimiter, join, resolve as resolvePath } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -1417,6 +1418,72 @@ void test("a reopened chat shows its tasks in the strip and /tasks, and can stop
     assert.equal(after.sentMessages.length, 0, "a task you stopped is not reported");
     await after.runner.emit({ type: "session_shutdown", reason: "quit" });
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+void test("the main chat shows scheduled entries in the strip and /tasks, and can remove them there", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ypi-ab-schedule-"));
+  const saved = { ...process.env };
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  for (const name of ["launchctl", "systemctl", "loginctl"]) {
+    writeFileSync(join(bin, name), "#!/bin/sh\n", { mode: 0o755 });
+  }
+  process.env["HOME"] = join(dir, "home");
+  process.env["PATH"] = `${bin}${delimiter}${saved["PATH"] ?? ""}`;
+  delete process.env["XDG_CONFIG_HOME"];
+  const memoryHome = join(dir, "optchat");
+  const chatDir = join(memoryHome, "profiles", "main");
+  const schedule = (...args: string[]): void => {
+    const done = spawnSync(process.execPath, [join(ROOT, "src", "bin.ts"), "schedule", ...args], {
+      encoding: "utf8",
+      env: { ...process.env, OPTCHAT_HOME: memoryHome },
+    });
+    assert.equal(done.status, 0, done.stderr);
+  };
+  try {
+    schedule("add", "tax-day", "--at", "2099-04-15 09:00", "pay the tax before noon");
+    const harness = await createExtensionHarness(dir);
+    harness.eventBus.emit(NAMED_CHAT_OPENED_EVENT, {
+      dir: chatDir,
+      hasUI: true,
+      watchDigestTime: { hour: 23, minute: 59 },
+    });
+    assert.match(harness.renderTasksWidget(100) ?? "", /◷ tax-day in \d+d/u);
+    schedule("add", "water", "--at", "07:00", "water the plants");
+    await waitForCondition(() => /water/u.test(harness.renderTasksWidget(100) ?? ""));
+
+    const command = harness.runner.getCommand("tasks");
+    assert.ok(command !== undefined);
+    const closed = command.handler("", harness.runner.createCommandContext());
+    await waitForCondition(() => harness.getActivePanel() !== undefined);
+    const panel = harness.getActivePanel()?.component;
+    assert.ok(panel !== undefined);
+    const screen = (): string =>
+      panel
+        .render(100)
+        .map((line) => stripTerminalSequences(line))
+        .join("\n");
+    assert.match(screen(), /◷ water +water the plants\s+\w{3} \w{3} \d+ 07:00 · in \d+/u);
+    assert.match(screen(), /◷ tax-day +pay the tax before noon\s+\w{3} Apr 15 2099 09:00 · in/u);
+    panel.handleInput?.("\u001B[B");
+    panel.handleInput?.("\r");
+    assert.match(
+      screen(),
+      /tax-day · scheduled[\s\S]*next \w{3} Apr 15 2099 09:00[\s\S]*once[\s\S]*pay the tax before noon/u,
+    );
+    panel.handleInput?.("k");
+    assert.match(screen(), /k again to remove/u);
+    panel.handleInput?.("k");
+    assert.match(screen(), /Removed tax-day/u);
+    assert.doesNotMatch(screen(), /◷ tax-day/u);
+    panel.handleInput?.("\u001B");
+    await closed;
+    assert.doesNotMatch(harness.renderTasksWidget(100) ?? "", /tax-day/u);
+    await harness.runner.emit({ type: "session_shutdown", reason: "quit" });
+  } finally {
+    process.env = saved;
     rmSync(dir, { recursive: true, force: true });
   }
 });
