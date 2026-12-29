@@ -82,6 +82,7 @@ function copyMemory(sourceDir: string, targetDir: string): void {
     if (!existsSync(from)) continue;
     cpSync(from, resolve(targetDir, basename(from)), {
       recursive: true,
+      dereference: true,
       mode: constants.COPYFILE_FICLONE,
     });
   }

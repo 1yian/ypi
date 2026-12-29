@@ -7,7 +7,10 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
+  renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { once } from "node:events";
@@ -295,6 +298,26 @@ void test("turning dreams off stops scheduled runs but not a forced one", async 
   const forced = await runDreamCommand(sandbox, ["--force"], { YPI_DREAM: "0" });
   assert.match(forced.output, /Dream completed/u);
   assert.equal(requests.length, 1);
+});
+
+void test("a dream writes through soft links to notes and rules kept elsewhere", async (t) => {
+  const sandbox = createSandbox(t, { "topic.md": "important\n" });
+  const shared = join(sandbox.dir, "shared");
+  mkdirSync(shared);
+  for (const name of ["memory", "AGENTS.md"]) {
+    renameSync(join(sandbox.chatDir, name), join(shared, name));
+    symlinkSync(join(shared, name), join(sandbox.chatDir, name));
+  }
+
+  const result = await dreamWith(sandbox, ({ staging }) => {
+    writeFileSync(join(staging.memoryDir, "topic.md"), "teapot\n");
+    writeFileSync(staging.agentsMdPath, "Keep replies very short.\n");
+  });
+
+  assert.equal(result.status, "ok");
+  assert.equal(readFileSync(join(shared, "memory", "topic.md"), "utf8"), "teapot\n");
+  assert.equal(readFileSync(join(shared, "AGENTS.md"), "utf8"), "Keep replies very short.\n");
+  assert.equal(readlinkSync(join(sandbox.chatDir, "AGENTS.md")), join(shared, "AGENTS.md"));
 });
 
 void test("a dream that lost its lock changes no note and leaves the newer dream's state alone", async (t) => {

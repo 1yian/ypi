@@ -434,6 +434,11 @@ function snapshotDirectory(rootDir: string): Map<string, FileSnapshot> {
   return files;
 }
 
+function liveRulesPath(chatDir: string): string {
+  const path = resolve(chatDir, "AGENTS.md");
+  return existsSync(path) ? realpathSync(path) : path;
+}
+
 export function createDreamStaging(chatDir: string, runId: string): DreamStaging {
   const liveMemoryDir = ensureMemoryDir(chatDir);
   const root = dreamStagingPath(chatDir, runId);
@@ -446,8 +451,7 @@ export function createDreamStaging(chatDir: string, runId: string): DreamStaging
     writePrivateFileAtomic(resolve(memoryDir, relPath), snap.content);
   }
 
-  const liveAgentsPath = resolve(chatDir, "AGENTS.md");
-  const baselineAgentsMd = readSnapshot(liveAgentsPath);
+  const baselineAgentsMd = readSnapshot(liveRulesPath(chatDir));
   if (baselineAgentsMd !== undefined) {
     writePrivateFileAtomic(agentsMdPath, baselineAgentsMd.content);
   }
@@ -696,7 +700,7 @@ export function applyDreamStaging(chatDir: string, staging: DreamStaging): Dream
     throw new Error("Dream staging files are missing; nothing was changed.");
   }
 
-  const agentsPath = resolve(chatDir, "AGENTS.md");
+  const agentsPath = liveRulesPath(chatDir);
   const agentsEntry: MergeEntry = {
     name: "AGENTS.md",
     path: agentsPath,
