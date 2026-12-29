@@ -13,17 +13,29 @@ function git(cwd: string, ...args: readonly string[]): string {
   return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
 }
 
-function startPoint(repo: string): string {
-  if (!git(repo, "remote").split("\n").includes("origin")) return "HEAD";
-  git(repo, "fetch", "--quiet", "origin");
+function startPoint(repo: string, base: string | undefined): string {
+  const shared = git(repo, "remote").split("\n").includes("origin");
+  if (shared) git(repo, "fetch", "--quiet", "origin");
+  if (base !== undefined) return base;
+  if (!shared) return "HEAD";
   git(repo, "remote", "set-head", "origin", "--auto");
   return "origin/HEAD";
 }
 
-export function addWorktree(from: string, branch: string): Worktree {
+export function addWorktree(from: string, branch: string, start?: string): Worktree {
   const repo = dirname(git(from, "rev-parse", "--path-format=absolute", "--git-common-dir"));
   const path = join(homedir(), "worktrees", basename(repo), branch);
-  git(repo, "worktree", "add", "--quiet", "--no-track", "-b", branch, path, startPoint(repo));
+  git(
+    repo,
+    "worktree",
+    "add",
+    "--quiet",
+    "--no-track",
+    "-b",
+    branch,
+    path,
+    startPoint(repo, start),
+  );
   return { repo, path, branch, base: git(path, "rev-parse", "HEAD") };
 }
 

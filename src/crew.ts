@@ -43,6 +43,7 @@ const SPAWN_HELP = [
   "  --worktree <repo>     Work in ~/worktrees/<repo>/<name>, on a new branch called <name>",
   "                        from origin's default branch (the current commit without an",
   "                        origin). Both are removed again if the worker changes nothing",
+  "  --base <ref>          With --worktree, start the branch there, like origin/val-mvp",
   "  --allow-tools <a,b>   With --fork-from, refuse every other tool",
   "  --system <file>       With --fork-from, add this file as a system message after the",
   "                        conversation (as user text on models that take none)",
@@ -301,6 +302,7 @@ function parseSpawnArgs(argv: readonly string[]) {
       name: { type: "string" },
       cwd: { type: "string" },
       worktree: { type: "string" },
+      base: { type: "string" },
       model: { type: "string" },
       thinking: { type: "string" },
       "fork-from": { type: "string" },
@@ -349,7 +351,7 @@ function spawnWorker(values: SpawnValues, name: string, task: string) {
 
 async function spawnInWorktree(values: SpawnValues, name: string, task: string) {
   if (values.worktree === undefined) return spawnWorker(values, name, task);
-  const tree = addWorktree(values.worktree, name);
+  const tree = addWorktree(values.worktree, name, values.base);
   try {
     const cwd = tree.path;
     return await spawnWorker({ ...values, cwd }, name, `${task}\n\n${worktreeNote(tree)}`);
@@ -371,8 +373,9 @@ export async function runSpawnCli(argv: readonly string[]): Promise<number> {
   const forking = values["fork-from"] !== undefined;
   const name = hyphenated(values.name ?? (forking ? "fork" : ""));
   const orphaned = !forking && (values["allow-tools"] !== undefined || values.system !== undefined);
-  const placedTwice = values.cwd !== undefined && values.worktree !== undefined;
-  if (name === "" || placedTwice || task.length === 0 || orphaned) {
+  const misplaced =
+    values.worktree === undefined ? values.base !== undefined : values.cwd !== undefined;
+  if (name === "" || misplaced || task.length === 0 || orphaned) {
     process.stderr.write(`${SPAWN_HELP}\n`);
     return 2;
   }

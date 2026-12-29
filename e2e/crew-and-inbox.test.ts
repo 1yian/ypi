@@ -193,6 +193,13 @@ void test("--worktree gives a worker its own branch and checkout, kept only when
     assert.match(busy.stdout, /Its work is on branch fix-late-taps/u);
     assert.ok(existsSync(join(path, "changed")));
 
+    git(repo, "tag", "old");
+    git(repo, "commit", "--quiet", "--allow-empty", "-m", "later");
+    const based = ["spawn", "--name", "from-old", "--worktree", repo, "--base", "old"];
+    assert.equal(run([...based, "change code"], { HOME: realpathSync(dir) }).status, 0);
+    const start = git(repo, "log", "-1", "--format=%s", "from-old").stdout.trim();
+    assert.equal(start, "start", "--base picks where the branch starts");
+
     assert.equal(run([...args, "again"], { HOME: realpathSync(dir) }).status, 1);
     assert.ok(existsSync(join(path, "changed")), "a taken name leaves the first work alone");
   } finally {
