@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -31,6 +32,7 @@ writeFileSync(join(process.env.FAKE_HERDR_DIR, "worker"), String(process.pid));
 setInterval(() => {}, 1000);
 return;
 }
+if (task.startsWith("change code")) writeFileSync("changed", "");
 const dir = process.env.PI_CODING_AGENT_SESSION_DIR;
 if (args.includes("--chat")) process.exit(4);
 mkdirSync(dir, { recursive: true });
@@ -142,9 +144,9 @@ void test("a task or note piped in after the command starts is still read", asyn
 void test("inside Herdr, each worker gets a workspace named after it and still hands back its answer", () => {
   const { dir, run, cleanUp } = setUp();
   try {
-    const first = run(["spawn", "--name", "subagent: one", "it's first"], { HERDR_ENV: "1" });
+    const first = run(["spawn", "--name", "subagent: Late taps", "it's first"], { HERDR_ENV: "1" });
     assert.equal(first.status, 0, first.stderr);
-    assert.match(first.stdout, /one is working in Herdr pane pane-of-one/u);
+    assert.match(first.stdout, /late-taps is working in Herdr pane pane-of-late-taps/u);
     assert.match(first.stdout, /answer to: it's first/u);
 
     const second = run(["spawn", "--name", "two", "second"], { HERDR_ENV: "1" });
@@ -160,6 +162,39 @@ void test("inside Herdr, each worker gets a workspace named after it and still h
 
     const calls = readFileSync(join(dir, "calls"), "utf8").trim().split("\n");
     assert.equal(calls.filter((call) => call === "workspace create").length, 4);
+  } finally {
+    cleanUp();
+  }
+});
+
+const git = (cwd: string, ...args: readonly string[]) =>
+  spawnSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...args], {
+    encoding: "utf8",
+  });
+
+void test("--worktree gives a worker its own branch and checkout, kept only when it holds work", () => {
+  const { dir, run, cleanUp } = setUp();
+  const repo = join(dir, "app");
+  try {
+    mkdirSync(repo);
+    git(repo, "init", "--quiet");
+    git(repo, "commit", "--quiet", "--allow-empty", "-m", "start");
+    const path = join(realpathSync(dir), "worktrees", "app", "fix-late-taps");
+    const args = ["spawn", "--name", "Fix late taps", "--worktree", repo];
+
+    const idle = run([...args, "look around"], { HOME: realpathSync(dir) });
+    assert.equal(idle.status, 0, idle.stderr);
+    assert.ok(idle.stdout.includes(path), "the worker is told where its checkout is");
+    assert.ok(!existsSync(path), "an unused checkout is removed");
+    assert.equal(git(repo, "branch", "--list", "fix-late-taps").stdout, "");
+
+    const busy = run([...args, "change code"], { HOME: realpathSync(dir) });
+    assert.equal(busy.status, 0, busy.stderr);
+    assert.match(busy.stdout, /Its work is on branch fix-late-taps/u);
+    assert.ok(existsSync(join(path, "changed")));
+
+    assert.equal(run([...args, "again"], { HOME: realpathSync(dir) }).status, 1);
+    assert.ok(existsSync(join(path, "changed")), "a taken name leaves the first work alone");
   } finally {
     cleanUp();
   }

@@ -20,6 +20,7 @@ import { z } from "zod";
 import { customSessionDir } from "./chats.ts";
 import { ChatNameSchema, chatPath, resolveMemoryHome } from "./config.ts";
 import { FORK_ENV, forkTask, IN_FORK_ENV, readForkPoint, type Fork } from "./fork.ts";
+import { addWorktree, settleWorktree, worktreeNote } from "./worktree.ts";
 
 const PANE_CHECK_MS = 5000;
 
@@ -27,7 +28,7 @@ const SPAWN_HELP = [
   "ypi spawn - Run a ypi worker and wait for its answer",
   "",
   "Usage:",
-  '  ypi spawn --name <name> [--cwd <dir>] [--model <model>] [--thinking <level>] "task"',
+  '  ypi spawn --name <name> [--cwd <dir> | --worktree <repo>] "task"',
   "  cat task.md | ypi spawn --name <name>",
   '  ypi spawn --fork-from <chat> "Implement this."',
   "",
@@ -37,6 +38,11 @@ const SPAWN_HELP = [
   'conversation, so keep the task short, like "Implement this." Its memory starts as a copy',
   "of the chat's and is deleted when it ends. A fork cannot fork again.",
   "",
+  "The name is also the row in the Herdr sidebar, so it is written like fix-late-taps.",
+  "",
+  "  --worktree <repo>     Work in ~/worktrees/<repo>/<name>, on a new branch called <name>",
+  "                        from origin's default branch (the current commit without an",
+  "                        origin). Both are removed again if the worker changes nothing",
   "  --allow-tools <a,b>   With --fork-from, refuse every other tool",
   "  --system <file>       With --fork-from, add this file as a system message after the",
   "                        conversation (as user text on models that take none)",
@@ -80,6 +86,13 @@ interface Job {
   readonly sessionId: string;
   readonly env: Readonly<Record<string, string>>;
 }
+
+const hyphenated = (name: string): string =>
+  name
+    .replace(/^subagent:/u, "")
+    .toLowerCase()
+    .replaceAll(/[^a-z0-9]+/gu, "-")
+    .replaceAll(/^-|-$/gu, "");
 
 const quote = (value: string): string => `'${value.replaceAll("'", `'\\''`)}'`;
 
@@ -214,9 +227,8 @@ async function runInHerdr(job: Job): Promise<number> {
   try {
     writeFileSync(join(dir, "task.md"), job.task);
     writeFileSync(join(dir, "run.sh"), workerScript(job, dir));
-    const label = job.name.replace(/^subagent: /u, "");
-    const pane = openWorkspace(label, job.cwd);
-    herdr("pane", "rename", pane, label);
+    const pane = openWorkspace(job.name, job.cwd);
+    herdr("pane", "rename", pane, job.name);
     herdr("pane", "run", pane, `exec sh ${quote(join(dir, "run.sh"))}`);
     process.stdout.write(`${job.name} is working in Herdr pane ${pane} (chat ${job.sessionId}).\n`);
     return await waitForExit(dir, pane);
@@ -288,6 +300,7 @@ function parseSpawnArgs(argv: readonly string[]) {
     options: {
       name: { type: "string" },
       cwd: { type: "string" },
+      worktree: { type: "string" },
       model: { type: "string" },
       thinking: { type: "string" },
       "fork-from": { type: "string" },
@@ -334,6 +347,18 @@ function spawnWorker(values: SpawnValues, name: string, task: string) {
   );
 }
 
+async function spawnInWorktree(values: SpawnValues, name: string, task: string) {
+  if (values.worktree === undefined) return spawnWorker(values, name, task);
+  const tree = addWorktree(values.worktree, name);
+  try {
+    const cwd = tree.path;
+    return await spawnWorker({ ...values, cwd }, name, `${task}\n\n${worktreeNote(tree)}`);
+  } finally {
+    const left = settleWorktree(tree);
+    if (left !== undefined) process.stdout.write(`\n${left}\n`);
+  }
+}
+
 export async function runSpawnCli(argv: readonly string[]): Promise<number> {
   const { values, positionals } = parseSpawnArgs(argv);
   if (values.help) {
@@ -344,15 +369,16 @@ export async function runSpawnCli(argv: readonly string[]): Promise<number> {
     positionals.length > 0 ? positionals.join(" ") : await readAll(process.stdin)
   ).trim();
   const forking = values["fork-from"] !== undefined;
-  const name = values.name ?? (forking ? "fork" : undefined);
+  const name = hyphenated(values.name ?? (forking ? "fork" : ""));
   const orphaned = !forking && (values["allow-tools"] !== undefined || values.system !== undefined);
-  if (name === undefined || task.length === 0 || orphaned) {
+  const placedTwice = values.cwd !== undefined && values.worktree !== undefined;
+  if (name === "" || placedTwice || task.length === 0 || orphaned) {
     process.stderr.write(`${SPAWN_HELP}\n`);
     return 2;
   }
   let outcome: Awaited<ReturnType<typeof spawnWorker>>;
   try {
-    outcome = await spawnWorker(values, name, task);
+    outcome = await spawnInWorktree(values, name, task);
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     return 1;
