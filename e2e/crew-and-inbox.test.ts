@@ -40,17 +40,12 @@ writeFileSync(join(dir, "2026_" + id + ".jsonl"), [JSON.stringify({ type: "sessi
 
 const FAKE_HERDR = `#!/usr/bin/env node
 const { spawn } = require("node:child_process");
-const { appendFileSync, existsSync, writeFileSync } = require("node:fs");
+const { appendFileSync } = require("node:fs");
 const args = process.argv.slice(2);
-const tab = process.env.FAKE_HERDR_DIR + "/tab";
 appendFileSync(process.env.FAKE_HERDR_DIR + "/calls", args.slice(0, 2).join(" ") + "\\n");
 const reply = (result) => process.stdout.write(JSON.stringify({ result }));
 const verb = args.slice(0, 2).join(" ");
-if (verb === "tab list") reply({ tabs: existsSync(tab) ? [{ tab_id: "t2", label: "crew" }] : [{ tab_id: "t1", label: "1" }] });
-if (verb === "tab create") { writeFileSync(tab, ""); reply({ root_pane: { pane_id: "p2" } }); }
-if (verb === "pane list") reply({ panes: [{ pane_id: "p1", tab_id: "t1" }, { pane_id: "p2", tab_id: "t2" }] });
-if (verb === "pane layout") reply({ layout: { panes: [{ pane_id: "p2", rect: { width: 170, height: 42 } }] } });
-if (verb === "pane split") reply({ pane: { pane_id: "p3" } });
+if (verb === "workspace create") reply({ root_pane: { pane_id: "pane-of-" + args[args.indexOf("--label") + 1] } });
 if (verb === "pane get") process.exit(process.env.FAKE_PANE_GONE ? 1 : 0);
 if (verb === "pane run" && !process.env.FAKE_PANE_GONE) spawn("sh", ["-c", args[3]], { stdio: "ignore", detached: true }).unref();
 `;
@@ -72,7 +67,6 @@ function setUp() {
     YPI_CHAT: "main",
     FAKE_HERDR_DIR: dir,
     HERDR_ENV: "",
-    HERDR_WORKSPACE_ID: "w1",
   };
   const run = (args: readonly string[], extra: NodeJS.ProcessEnv = {}, input = "") =>
     spawnSync(process.execPath, [BIN, ...args], {
@@ -145,16 +139,16 @@ void test("a task or note piped in after the command starts is still read", asyn
   }
 });
 
-void test("inside Herdr, workers share one crew tab, split its panes, and still hand back answers", () => {
+void test("inside Herdr, each worker gets a workspace named after it and still hands back its answer", () => {
   const { dir, run, cleanUp } = setUp();
   try {
-    const first = run(["spawn", "--name", "one", "it's first"], { HERDR_ENV: "1" });
+    const first = run(["spawn", "--name", "subagent: one", "it's first"], { HERDR_ENV: "1" });
     assert.equal(first.status, 0, first.stderr);
-    assert.match(first.stdout, /one is working in Herdr pane p2/u);
+    assert.match(first.stdout, /one is working in Herdr pane pane-of-one/u);
     assert.match(first.stdout, /answer to: it's first/u);
 
     const second = run(["spawn", "--name", "two", "second"], { HERDR_ENV: "1" });
-    assert.match(second.stdout, /two is working in Herdr pane p3/u);
+    assert.match(second.stdout, /two is working in Herdr pane pane-of-two/u);
     assert.match(second.stdout, /answer to: second/u);
 
     const crashed = run(["spawn", "--name", "three", "crash"], { HERDR_ENV: "1" });
@@ -165,8 +159,7 @@ void test("inside Herdr, workers share one crew tab, split its panes, and still 
     assert.match(closed.stderr, /four stopped early/u);
 
     const calls = readFileSync(join(dir, "calls"), "utf8").trim().split("\n");
-    assert.equal(calls.filter((call) => call === "tab create").length, 1);
-    assert.equal(calls.filter((call) => call === "pane split").length, 3);
+    assert.equal(calls.filter((call) => call === "workspace create").length, 4);
   } finally {
     cleanUp();
   }

@@ -2,14 +2,11 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
-  closeSync,
   existsSync,
   mkdtempSync,
-  openSync,
   readFileSync,
   realpathSync,
   rmSync,
-  statSync,
   watch,
   writeFileSync,
 } from "node:fs";
@@ -24,11 +21,6 @@ import { customSessionDir } from "./chats.ts";
 import { ChatNameSchema, chatPath, resolveMemoryHome } from "./config.ts";
 import { FORK_ENV, forkTask, IN_FORK_ENV, readForkPoint, type Fork } from "./fork.ts";
 
-const CREW_TAB = "crew";
-const CELL_ASPECT = 2.2;
-const LOCK_PATH = join(tmpdir(), "ypi-crew.lock");
-const LOCK_STALE_MS = 15_000;
-const LOCK_RETRY_MS = 100;
 const PANE_CHECK_MS = 5000;
 
 const SPAWN_HELP = [
@@ -50,24 +42,15 @@ const SPAWN_HELP = [
   "                        conversation (as user text on models that take none)",
   "  --usage <file>        Write the worker's turns, tokens, and cost to this JSON file",
   "",
-  "Inside Herdr the worker runs live in a pane of the crew tab, where you can watch it or",
-  "type to it. The pane closes when the worker finishes, or when ypi spawn itself is",
-  "stopped or killed. Elsewhere it runs without a screen.",
+  "Inside Herdr the worker runs live in its own workspace, named after it in the sidebar,",
+  "where you can watch it or type to it. The workspace closes when the worker finishes, or",
+  "when ypi spawn itself is stopped or killed. Elsewhere it runs without a screen.",
   "Prints the worker's final answer. Exits non-zero if the worker did not finish.",
 ].join("\n");
 
 const reply = <T extends z.ZodType>(result: T) => z.object({ result });
 const PaneRef = z.object({ pane_id: z.string() });
-const RectSchema = z.object({ width: z.number(), height: z.number() });
-const TabSchema = z.object({ tab_id: z.string(), label: z.string() });
-const TabPaneSchema = PaneRef.extend({ tab_id: z.string() });
-const PlacedPaneSchema = PaneRef.extend({ rect: RectSchema });
-const PlacedPanesSchema = z.object({ panes: z.array(PlacedPaneSchema) });
-const TabsSchema = reply(z.object({ tabs: z.array(TabSchema) }));
-const PanesSchema = reply(z.object({ panes: z.array(TabPaneSchema) }));
-const LayoutSchema = reply(z.object({ layout: PlacedPanesSchema }));
-const TabCreatedSchema = reply(z.object({ root_pane: PaneRef }));
-const PaneCreatedSchema = reply(z.object({ pane: PaneRef }));
+const WorkspaceCreatedSchema = reply(z.object({ root_pane: PaneRef }));
 const BlockSchema = z.object({ type: z.string(), text: z.string().optional() });
 const UsageSchema = z.object({
   input: z.number(),
@@ -105,50 +88,12 @@ function herdr(...args: readonly string[]): unknown {
   return output.trim().length === 0 ? undefined : JSON.parse(output);
 }
 
-function pause(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-function withLayoutLock<T>(run: () => T): T {
-  for (;;) {
-    try {
-      closeSync(openSync(LOCK_PATH, "wx"));
-      break;
-    } catch {
-      const held = statSync(LOCK_PATH, { throwIfNoEntry: false });
-      if (held !== undefined && Date.now() - held.mtimeMs > LOCK_STALE_MS) {
-        rmSync(LOCK_PATH, { force: true });
-      }
-      pause(LOCK_RETRY_MS);
-    }
-  }
-  try {
-    return run();
-  } finally {
-    rmSync(LOCK_PATH, { force: true });
-  }
-}
-
-function openPane(workspace: string, cwd: string): string {
-  const tabs = TabsSchema.parse(herdr("tab", "list", "--workspace", workspace)).result.tabs;
-  const crew = tabs.find((tab) => tab.label === CREW_TAB);
+function openWorkspace(label: string, cwd: string): string {
   const place = ["--cwd", cwd, "--no-focus"];
-  if (crew === undefined) {
-    const created = herdr("tab", "create", "--workspace", workspace, "--label", CREW_TAB, ...place);
-    return TabCreatedSchema.parse(created).result.root_pane.pane_id;
-  }
-  const panes = PanesSchema.parse(herdr("pane", "list", "--workspace", workspace)).result.panes;
-  const member = panes.find((pane) => pane.tab_id === crew.tab_id);
-  if (member === undefined) throw new Error("The crew tab has no panes.");
-  const layout = LayoutSchema.parse(herdr("pane", "layout", "--pane", member.pane_id));
-  const [largest] = layout.result.layout.panes.toSorted(
-    (a, b) => b.rect.width * b.rect.height - a.rect.width * a.rect.height,
+  const created = WorkspaceCreatedSchema.parse(
+    herdr("workspace", "create", "--label", label, ...place),
   );
-  if (largest === undefined) throw new Error("The crew tab has no panes.");
-  const wide = largest.rect.width > largest.rect.height * CELL_ASPECT;
-  const direction = wide ? "right" : "down";
-  const split = herdr("pane", "split", largest.pane_id, "--direction", direction, ...place);
-  return PaneCreatedSchema.parse(split).result.pane.pane_id;
+  return created.result.root_pane.pane_id;
 }
 
 function workerArgs(job: Job): string[] {
@@ -264,13 +209,14 @@ function workerScript(job: Job, dir: string): string {
   ].join("\n");
 }
 
-async function runInHerdr(job: Job, workspace: string): Promise<number> {
+async function runInHerdr(job: Job): Promise<number> {
   const dir = mkdtempSync(join(tmpdir(), "ypi-crew-"));
   try {
     writeFileSync(join(dir, "task.md"), job.task);
     writeFileSync(join(dir, "run.sh"), workerScript(job, dir));
-    const pane = withLayoutLock(() => openPane(workspace, job.cwd));
-    herdr("pane", "rename", pane, job.name.replace(/^subagent: /u, ""));
+    const label = job.name.replace(/^subagent: /u, "");
+    const pane = openWorkspace(label, job.cwd);
+    herdr("pane", "rename", pane, label);
     herdr("pane", "run", pane, `exec sh ${quote(join(dir, "run.sh"))}`);
     process.stdout.write(`${job.name} is working in Herdr pane ${pane} (chat ${job.sessionId}).\n`);
     return await waitForExit(dir, pane);
@@ -356,9 +302,7 @@ function parseSpawnArgs(argv: readonly string[]) {
 type SpawnValues = ReturnType<typeof parseSpawnArgs>["values"];
 
 async function runJob(job: Job) {
-  const workspace =
-    process.env["HERDR_ENV"] === "1" ? process.env["HERDR_WORKSPACE_ID"] : undefined;
-  const code = workspace === undefined ? runHeadless(job).code : await runInHerdr(job, workspace);
+  const code = process.env["HERDR_ENV"] === "1" ? await runInHerdr(job) : runHeadless(job).code;
   return { job, code, answer: readAnswer(job) };
 }
 
