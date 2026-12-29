@@ -227,7 +227,13 @@ async function waitForExit(dir: string, pane: string): Promise<number> {
   const watcher = watch(dir);
   try {
     while (!existsSync(path)) {
-      await Promise.race([once(watcher, "change"), delay(PANE_CHECK_MS)]);
+      const round = new AbortController();
+      const { signal } = round;
+      await Promise.race([
+        once(watcher, "change", { signal }),
+        delay(PANE_CHECK_MS, undefined, { signal }),
+      ]);
+      round.abort();
       if (!existsSync(path) && !paneIsOpen(pane) && !existsSync(path)) return 1;
     }
     return Number(readFileSync(path, "utf8"));
