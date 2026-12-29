@@ -264,7 +264,7 @@ async function runInHerdr(job: Job, workspace: string): Promise<number> {
     writeFileSync(join(dir, "task.md"), job.task);
     writeFileSync(join(dir, "run.sh"), workerScript(job, dir));
     const pane = withLayoutLock(() => openPane(workspace, job.cwd));
-    herdr("pane", "rename", pane, job.name);
+    herdr("pane", "rename", pane, job.name.replace(/^subagent: /u, ""));
     herdr("pane", "run", pane, `exec sh ${quote(join(dir, "run.sh"))}`);
     process.stdout.write(`${job.name} is working in Herdr pane ${pane} (chat ${job.sessionId}).\n`);
     return await waitForExit(dir, pane);
