@@ -154,6 +154,7 @@ Run `/calm` inside Pi to toggle zen focus mode (persisted to `~/.pi/agent/ypi-ca
 - **`ypi spawn --name <name> "task"`** runs a `ypi` worker, waits for it, and prints its final answer. Run it as a background bash job and the chat stays free, then wakes with the answer. Pipe a longer task in on stdin, and use `--cwd`, `--model`, or `--thinking` to choose where and with what it runs. `--usage <file>` writes the worker's turns, tokens, and cost as JSON.
 - **`--worktree <repo>`** gives the worker its own checkout. Names are always hyphenated, so `--name fix-late-taps --worktree ~/Projects/fieldlight` is a `fix-late-taps` row in the sidebar, a `fix-late-taps` branch, and `~/worktrees/fieldlight/fix-late-taps`. The branch starts from origin's default branch, or from `--base <ref>`. A worker that changes nothing leaves nothing behind.
 - Inside [Herdr](https://herdr.dev), each worker gets its own workspace, named after it in the sidebar, so you can watch it or type to it. The workspace closes when the worker finishes. Stopping the `ypi spawn` job, or killing it any other way, ends the worker too. Elsewhere the worker runs without a screen.
+- Workers run at low priority, and number-crunching libraries in them (OpenMP, BLAS, OpenCV) get one thread per 16 cores each, so several workers at once leave the computer usable. Set `OMP_NUM_THREADS` and the like yourself to change that.
 - **`ypi notify --from <name> "message"`** leaves a message for the chat named `main` and wakes it. If that chat is closed, the message arrives when it next opens. Use it from cron, launchd, or any script. When the words are your own, arriving from somewhere else such as a chat app, use `--from-user <channel>` instead: the note then says it is from you and that the reply has to go back through that channel. Your own words reach a busy chat between steps, as if you had typed them, while automated notes wait until it is done.
 
 ## Schedule
@@ -164,6 +165,7 @@ Run `/calm` inside Pi to toggle zen focus mode (persisted to `~/.pi/agent/ypi-ca
 ypi schedule add tax-day --at "2030-04-15 09:00" "Pay the estimated tax."
 ypi schedule add water --at 07:00 "Water the plants."
 ypi schedule add review --at "mon 09:00" "Review the week."
+ypi schedule add disk --at "every 5m" --run "check-disk"
 ypi schedule list
 ypi schedule remove water
 ```
@@ -171,6 +173,8 @@ ypi schedule remove water
 Each entry is its own job in the system's scheduler, a launchd agent on macOS (`com.ypi.schedule.<name>`) and a systemd user timer on Linux (`ypi-schedule-<name>.timer`). The job file is the only record of the entry, and ypi touches no other jobs. Nothing has to stay running: entries survive restarts and reboots, and a time missed while the computer was asleep or off fires when it is back. A one-time entry is removed once it has fired. On Linux, `loginctl enable-linger` keeps timers running while you are logged out.
 
 A firing entry leaves a note with `ypi notify`, so it waits if the chat is closed. The `main` chat shows its entries in the strip below the composer with the time left, and `/tasks` lists them beside background tasks with what each one says and when it fires next. Press Enter for the whole message and `k` twice to remove one.
+
+`--run` makes the entry a shell command instead of a message, at any kind of time. The chat is woken only when the command prints something or fails, with that output, and not again while the output stays the same. These entries are in `/tasks` but not in the strip.
 
 ## Forks
 

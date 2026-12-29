@@ -21,12 +21,14 @@ export type When =
       readonly day: number;
     })
   | (Clock & { readonly kind: "daily" })
-  | (Clock & { readonly kind: "weekly"; readonly weekday: number });
+  | (Clock & { readonly kind: "weekly"; readonly weekday: number })
+  | { readonly kind: "interval"; readonly minutes: number };
 
 export interface ScheduleEntry {
   readonly name: string;
   readonly when: When;
   readonly message: string;
+  readonly run?: boolean | undefined;
   readonly created: number;
   readonly memoryHome: string;
 }
@@ -36,6 +38,8 @@ const two = (value: number): string => String(value).padStart(2, "0");
 const clockTime = ({ hour, minute }: Clock): string => `${two(hour)}:${two(minute)}`;
 
 export function parseWhen(text: string): When | undefined {
+  const minutes = Number(/^every (\d{1,4})m$/u.exec(text.trim().toLowerCase())?.[1] ?? 0);
+  if (minutes > 0) return { kind: "interval", minutes };
   const match = /^(?:(\d{4})-(\d\d)-(\d\d) |([a-z]{3}) )?(\d{1,2}):(\d\d)$/u.exec(
     text.trim().toLowerCase(),
   );
@@ -62,6 +66,7 @@ export function parseWhen(text: string): When | undefined {
 }
 
 function formatWhen(when: When): string {
+  if (when.kind === "interval") return `every ${when.minutes}m`;
   if (when.kind === "daily") return clockTime(when);
   if (when.kind === "weekly") return `${WEEKDAYS[when.weekday] ?? ""} ${clockTime(when)}`;
   return `${when.year}-${two(when.month)}-${two(when.day)} ${clockTime(when)}`;
@@ -69,6 +74,7 @@ function formatWhen(when: When): string {
 
 export function describeRepeat(when: When): string {
   if (when.kind === "once") return "once";
+  if (when.kind === "interval") return `every ${when.minutes} min`;
   if (when.kind === "daily") return `every day at ${clockTime(when)}`;
   const day = WEEKDAYS[when.weekday] ?? "";
   return `every ${day.charAt(0).toUpperCase()}${day.slice(1)} at ${clockTime(when)}`;
@@ -81,7 +87,11 @@ export function formatMoment(date: Date, now: Date = new Date()): string {
   return `${weekday.charAt(0).toUpperCase()}${weekday.slice(1)} ${MONTHS[date.getMonth()] ?? ""} ${date.getDate()}${year} ${time}`;
 }
 
-function occurrenceNear(when: Exclude<When, { kind: "once" }>, from: Date, step: 1 | -1): Date {
+function occurrenceNear(
+  when: Extract<When, { kind: "daily" | "weekly" }>,
+  from: Date,
+  step: 1 | -1,
+): Date {
   for (let offset = 0; ; offset += step) {
     const date = new Date(
       from.getFullYear(),
@@ -100,12 +110,16 @@ const onceAt = (when: Extract<When, { kind: "once" }>): Date =>
   new Date(when.year, when.month - 1, when.day, when.hour, when.minute);
 
 export function nextFire(when: When, now: Date = new Date()): Date {
+  if (when.kind === "interval") return new Date(now.getTime() + when.minutes * 60_000);
   return when.kind === "once" ? onceAt(when) : occurrenceNear(when, now, 1);
 }
 
 export function isDue(entry: ScheduleEntry, firedAt: number | undefined, now: Date): boolean {
   const horizon = new Date(now.getTime() + EARLY_GRACE_MS);
   if (entry.when.kind === "once") return onceAt(entry.when) <= horizon;
+  if (entry.when.kind === "interval") {
+    return horizon.getTime() >= (firedAt ?? entry.created) + entry.when.minutes * 60_000;
+  }
   return occurrenceNear(entry.when, horizon, -1).getTime() > (firedAt ?? entry.created);
 }
 
@@ -113,6 +127,7 @@ const EntrySchema = z.object({
   name: z.string(),
   when: z.string(),
   message: z.string(),
+  run: z.boolean().optional(),
   created: z.number(),
   memoryHome: z.string(),
 });
@@ -179,12 +194,16 @@ const launchLabel = (name: string): string => `com.ypi.schedule.${name}`;
 
 const launchDomain = (): string => `gui/${String(process.getuid?.() ?? 0)}`;
 
-function launchCalendar(when: When): string {
+function launchTiming(when: When): string {
+  if (when.kind === "interval") {
+    return `<key>StartInterval</key><integer>${when.minutes * 60}</integer>`;
+  }
   const fields: (readonly [string, number])[] = [];
   if (when.kind === "once") fields.push(["Month", when.month], ["Day", when.day]);
   if (when.kind === "weekly") fields.push(["Weekday", when.weekday]);
   fields.push(["Hour", when.hour], ["Minute", when.minute]);
-  return fields.map(([key, value]) => `<key>${key}</key><integer>${value}</integer>`).join("");
+  const calendar = fields.map(([key, value]) => `<key>${key}</key><integer>${value}</integer>`);
+  return `<key>StartCalendarInterval</key><dict>${calendar.join("")}</dict>`;
 }
 
 const launchd: Scheduler = {
@@ -210,7 +229,7 @@ const launchd: Scheduler = {
         "<dict>",
         `<key>Label</key><string>${launchLabel(entry.name)}</string>`,
         `<key>ProgramArguments</key><array>${strings}</array>`,
-        `<key>StartCalendarInterval</key><dict>${launchCalendar(entry.when)}</dict>`,
+        launchTiming(entry.when),
         "<key>RunAtLoad</key><true/>",
         `<key>EnvironmentVariables</key><dict>${variables}</dict>`,
         `<key>StandardOutPath</key><string>${xml(job.log)}</string>`,
@@ -240,10 +259,11 @@ const quoted = (text: string): string =>
     .replaceAll('"', String.raw`\"`)
     .replaceAll("%", "%%")}"`;
 
-function onCalendar(when: When): string {
-  if (when.kind === "once") return `${formatWhen(when)}:00`;
+function timerTiming(when: When): string {
+  if (when.kind === "interval") return `OnUnitActiveSec=${when.minutes}min`;
+  if (when.kind === "once") return `OnCalendar=${formatWhen(when)}:00`;
   const day = when.kind === "weekly" ? `${WEEKDAYS[when.weekday] ?? ""} ` : "";
-  return `${day}*-*-* ${clockTime(when)}:00`;
+  return `OnCalendar=${day}*-*-* ${clockTime(when)}:00`;
 }
 
 const systemd: Scheduler = {
@@ -278,7 +298,7 @@ const systemd: Scheduler = {
         `Description=ypi schedule ${entry.name}`,
         `X-YpiEntry=${serialize(entry)}`,
         "[Timer]",
-        `OnCalendar=${onCalendar(entry.when)}`,
+        timerTiming(entry.when),
         "OnStartupSec=5s",
         "AccuracySec=1s",
         "[Install]",
@@ -368,6 +388,25 @@ export function recordFired(entry: ScheduleEntry, at: Date): void {
   writeFileSync(firedPath(entry), String(at.getTime()));
 }
 
+const saidPath = (entry: Pick<ScheduleEntry, "memoryHome" | "name">): string =>
+  join(entry.memoryHome, "schedule", `${entry.name}.said`);
+
+export function isNews(entry: ScheduleEntry, said: string): boolean {
+  if (said.length === 0) {
+    rmSync(saidPath(entry), { force: true });
+    return false;
+  }
+  try {
+    return readFileSync(saidPath(entry), "utf8") !== said;
+  } catch {
+    return true;
+  }
+}
+
+export function recordSaid(entry: ScheduleEntry, said: string): void {
+  writeFileSync(saidPath(entry), said);
+}
+
 export function removeSchedule(
   name: string,
   memoryHome: string,
@@ -377,6 +416,7 @@ export function removeSchedule(
     throw new Error(`No scheduled entry named ${name}.`);
   }
   rmSync(firedPath({ memoryHome, name }), { force: true });
+  rmSync(saidPath({ memoryHome, name }), { force: true });
   scheduler().uninstall(name, env);
 }
 

@@ -11,7 +11,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, getPriority, tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -32,6 +32,7 @@ writeFileSync(join(process.env.FAKE_HERDR_DIR, "worker"), String(process.pid));
 setInterval(() => {}, 1000);
 return;
 }
+if (task === "share") writeFileSync(join(process.env.FAKE_HERDR_DIR, "share"), require("node:os").getPriority() + " " + process.env.OMP_NUM_THREADS + " " + process.env.MKL_NUM_THREADS);
 if (task.startsWith("change code")) writeFileSync("changed", "");
 const dir = process.env.PI_CODING_AGENT_SESSION_DIR;
 if (args.includes("--chat")) process.exit(4);
@@ -237,6 +238,24 @@ void test("killing ypi spawn, as stopping its task does, ends the worker in its 
     await until(() => !alive(worker), "the worker is gone once ypi spawn is killed");
   } finally {
     if (worker !== 0 && alive(worker)) process.kill(worker, "SIGKILL");
+    cleanUp();
+  }
+});
+
+void test("workers run at low priority with a small share of threads, so they cannot starve the computer", () => {
+  const { dir, run, cleanUp } = setUp();
+  try {
+    for (const herdr of ["", "1"]) {
+      rmSync(join(dir, "share"), { force: true });
+      const env = { HERDR_ENV: herdr, OMP_NUM_THREADS: undefined, MKL_NUM_THREADS: "3" };
+      const ended = run(["spawn", "--name", "a", "share"], env);
+      assert.equal(ended.status, 0, ended.stderr);
+      const [priority, threads, chosen] = readFileSync(join(dir, "share"), "utf8").split(" ");
+      assert.ok(Number(priority) >= Math.min(19, getPriority() + 10), `priority ${priority}`);
+      assert.ok(Number(threads) <= Math.max(1, availableParallelism() / 16), `threads ${threads}`);
+      assert.equal(chosen, "3", "a limit already set is kept");
+    }
+  } finally {
     cleanUp();
   }
 });

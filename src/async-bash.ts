@@ -473,12 +473,13 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
   const schedules = watchSchedules(() => {
     uiSync.run?.();
   });
+  const wakingSchedules = () => schedules.list().filter((entry) => entry.run !== true);
 
   const syncWidget = (): void => {
     if (activeCtx?.hasUI !== true) return;
     const tasks = manager.listTasks();
     const shouldMount =
-      !panelOpen && (schedules.list().length > 0 || tasks.some((t) => belongsInTasksBar(t)));
+      !panelOpen && (wakingSchedules().length > 0 || tasks.some((t) => belongsInTasksBar(t)));
     if (shouldMount) {
       if (!widgetMounted) {
         widgetMounted = true;
@@ -491,7 +492,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
             const widget = createTasksStatusWidget(
               {
                 listTasks: () => manager.listTasks(),
-                listScheduled: schedules.list,
+                listScheduled: wakingSchedules,
                 isSelected: () => barSelected,
                 onOpenTasks: () => {
                   if (activeCtx !== undefined) {
@@ -536,7 +537,7 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
       (t) => t.mode === "foreground" && t.status === "running",
     ).length;
     const scheduled = schedules.list().length;
-    const shownInBar = tasks.filter((t) => belongsInTasksBar(t)).length + scheduled;
+    const shownInBar = tasks.filter((t) => belongsInTasksBar(t)).length + wakingSchedules().length;
     if (shownInBar === 0 && barSelected) {
       barSelected = false;
       pi.events.emit(TASKS_BAR_SELECT_EVENT, { selected: false });

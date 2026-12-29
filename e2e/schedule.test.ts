@@ -130,6 +130,42 @@ void test("a fired entry wakes the main chat once, and only when its time has co
   }
 });
 
+void test("a command entry wakes the chat only when it has something new to say", () => {
+  const { dir, run, notes, cleanUp } = setUp();
+  try {
+    const said = join(dir, "said");
+    writeFileSync(said, "");
+    const added = run(["add", "disk", "--at", "every 5m", "--run", `cat "${said}"`]);
+    assert.match(added.stdout, /Scheduled disk: every 5 min, next /u, added.stderr);
+    assert.match(run(["list"]).stdout, /disk .*\(every 5 min\) cat /u);
+
+    const fired = join(dir, "optchat", "schedule", "disk.fired");
+    const fireDue = (): void => {
+      writeFileSync(fired, "0");
+      assert.equal(run(["fire", "disk"]).status, 0);
+    };
+    run(["fire", "disk"]);
+    assert.equal(existsSync(fired), false, "not due yet");
+    fireDue();
+    assert.deepEqual(notes(), [], "silence wakes nobody");
+    writeFileSync(said, "disk is full\n");
+    fireDue();
+    fireDue();
+    assert.equal(notes().length, 1, "the same words are said once");
+    assert.match(notes()[0] ?? "", /disk, every 5 min[\s\S]*disk is full/u);
+    writeFileSync(said, "");
+    fireDue();
+    writeFileSync(said, "disk is full\n");
+    fireDue();
+    assert.equal(notes().length, 2, "said again after it had cleared");
+    rmSync(said);
+    fireDue();
+    assert.equal(notes().length, 3, "a failing command is news");
+  } finally {
+    cleanUp();
+  }
+});
+
 void test("bad input is refused and one chat memory cannot touch another's entries", () => {
   const { dir, run, cleanUp } = setUp();
   try {

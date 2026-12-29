@@ -10,7 +10,7 @@ import {
   watch,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { text as readAll } from "node:stream/consumers";
 import { setTimeout as delay } from "node:timers/promises";
@@ -23,6 +23,22 @@ import { FORK_ENV, forkTask, IN_FORK_ENV, readForkPoint, type Fork } from "./for
 import { addWorktree, settleWorktree, worktreeNote } from "./worktree.ts";
 
 const PANE_CHECK_MS = 5000;
+
+const LOW_PRIORITY = ["nice", "-n", "10"] as const;
+const THREAD_LIMITS = [
+  "OMP_NUM_THREADS",
+  "OPENBLAS_NUM_THREADS",
+  "MKL_NUM_THREADS",
+  "VECLIB_MAXIMUM_THREADS",
+  "NUMEXPR_NUM_THREADS",
+  "OPENCV_FOR_THREADS_NUM",
+] as const;
+
+function fairShare(): Readonly<Record<string, string>> {
+  const share = Math.floor(availableParallelism() / 16);
+  const threads = String(Math.max(1, share));
+  return Object.fromEntries(THREAD_LIMITS.map((name) => [name, process.env[name] ?? threads]));
+}
 
 const SPAWN_HELP = [
   "ypi spawn - Run a ypi worker and wait for its answer",
@@ -203,11 +219,13 @@ async function waitForExit(dir: string, pane: string): Promise<number> {
 
 function workerScript(job: Job, dir: string): string {
   const bin = resolve(import.meta.dirname, "bin.ts");
-  const env = Object.entries(job.env).map(([key, value]) => `${key}=${quote(value)}`);
+  const env = Object.entries({ ...fairShare(), ...job.env }).map(
+    ([key, value]) => `${key}=${quote(value)}`,
+  );
   const args = [process.execPath, bin, "--auto-exit", ...workerArgs(job)].map((part) =>
     quote(part),
   );
-  const command = [...env, ...args].join(" ");
+  const command = [...env, ...LOW_PRIORITY, ...args].join(" ");
   const partial = quote(join(dir, "exit.tmp"));
   const finish = (code: string): string =>
     `printf %s ${code} > ${partial}; mv ${partial} ${quote(join(dir, "exit"))}`;
@@ -240,9 +258,11 @@ async function runInHerdr(job: Job): Promise<number> {
 
 function runHeadless(job: Job, timeout?: number) {
   const bin = resolve(import.meta.dirname, "bin.ts");
-  const result = spawnSync(process.execPath, [bin, "-p", ...workerArgs(job), job.task], {
+  const [nice, ...level] = LOW_PRIORITY;
+  const command = [...level, process.execPath, bin, "-p", ...workerArgs(job), job.task];
+  const result = spawnSync(nice, command, {
     cwd: job.cwd,
-    env: { ...process.env, ...job.env },
+    env: { ...process.env, ...fairShare(), ...job.env },
     stdio: ["ignore", "ignore", "inherit"],
     ...(timeout === undefined ? {} : { timeout }),
   });
