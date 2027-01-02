@@ -143,6 +143,7 @@ export interface AsyncBashManagerOptions {
   readonly onNotification?: (notification: TaskNotification) => void;
   readonly onTasksChanged?: (runningBackgroundCount: number) => void;
   readonly onTaskOutput?: (taskId: string) => void;
+  readonly onFileWritten?: (path: string) => void;
 }
 
 interface ManagedTask {
@@ -468,8 +469,8 @@ function adoptedTask(root: string, record: TaskRecord): ManagedTask {
   };
 }
 
-function writeRecordOf(task: ManagedTask): void {
-  if (!task.kept || task.pid === undefined || task.backgroundReason === undefined) return;
+function writeRecordOf(task: ManagedTask): boolean {
+  if (!task.kept || task.pid === undefined || task.backgroundReason === undefined) return false;
   writeTaskRecord(task.files, {
     id: task.id,
     title: task.title,
@@ -482,6 +483,7 @@ function writeRecordOf(task: ManagedTask): void {
     remindAfterSeconds: task.remindAfterSeconds,
     backgroundReason: task.backgroundReason,
   });
+  return true;
 }
 
 function stopRunning(task: ManagedTask): void {
@@ -503,6 +505,7 @@ export class AsyncBashManager {
   private readonly onNotification: ((notification: TaskNotification) => void) | undefined;
   private readonly onTasksChanged: ((runningBackgroundCount: number) => void) | undefined;
   private readonly onTaskOutput: ((taskId: string) => void) | undefined;
+  private readonly onFileWritten: ((path: string) => void) | undefined;
   private readonly tasks = new Map<string, ManagedTask>();
   private shuttingDown = false;
 
@@ -514,6 +517,7 @@ export class AsyncBashManager {
     this.onNotification = options.onNotification;
     this.onTasksChanged = options.onTasksChanged;
     this.onTaskOutput = options.onTaskOutput;
+    this.onFileWritten = options.onFileWritten;
   }
 
   private allocateId(): string {
@@ -605,6 +609,7 @@ export class AsyncBashManager {
 
   private finalize(task: ManagedTask, exit: ExitStatus | undefined): void {
     const lost = exit === undefined && task.errorMessage === undefined;
+    this.onFileWritten?.(task.files.log);
     task.endedAt = exit?.at ?? (lost ? task.lastOutputAt : Date.now());
     task.exitCode = exit?.code;
     if (lost) {
@@ -630,10 +635,19 @@ export class AsyncBashManager {
     this.onNotification?.({ kind: "completion", task: snapshot, outputTail, xml });
   }
 
+  private record(task: ManagedTask): void {
+    if (writeRecordOf(task)) this.onFileWritten?.(task.files.record);
+  }
+
+  private stopNow(task: ManagedTask): void {
+    stopRunning(task);
+    this.onFileWritten?.(task.files.log);
+  }
+
   private keep(task: ManagedTask): void {
     if (!this.insideChat || !canOutliveChat() || task.pid === undefined) return;
     task.kept = true;
-    writeRecordOf(task);
+    this.record(task);
     task.runner?.stdin?.write("keep\n");
   }
 
@@ -668,7 +682,7 @@ export class AsyncBashManager {
         if (task.status !== "running" || this.shuttingDown) return;
         const firedAt = Date.now();
         task.remindedAt = firedAt;
-        writeRecordOf(task);
+        this.record(task);
         const snapshot = toSnapshot(task);
         const outputTail = readTailPreview(task);
         const xml = formatReminderXml(snapshot, outputTail, firedAt);
@@ -763,7 +777,7 @@ export class AsyncBashManager {
   public stopTask(id: string): TaskSnapshot {
     const task = this.requireTask(id);
     if (task.status !== "running") return toSnapshot(task);
-    stopRunning(task);
+    this.stopNow(task);
     this.emitRunningCount();
     this.pruneFinishedTasks();
     this.syncPoller();
@@ -781,7 +795,7 @@ export class AsyncBashManager {
     );
     task.remindedAt = Date.now();
     task.waitsFor = waitsFor ?? task.waitsFor;
-    writeRecordOf(task);
+    this.record(task);
     this.armReminderTimer(task);
     return toSnapshot(task);
   }
@@ -795,7 +809,7 @@ export class AsyncBashManager {
         task.runner?.stdin?.end();
         task.runner?.unref();
       } else {
-        stopRunning(task);
+        this.stopNow(task);
         task.onForegroundEnd?.();
       }
     }
@@ -926,7 +940,7 @@ export class AsyncBashManager {
 
       const stopOnAbort = (): void => {
         this.readOutput(task);
-        stopRunning(task);
+        this.stopNow(task);
         this.emitRunningCount();
         this.pruneFinishedTasks();
         this.syncPoller();

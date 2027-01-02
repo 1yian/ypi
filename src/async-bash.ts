@@ -31,7 +31,12 @@ import {
   TASKS_WIDGET_KEY,
   type BackgroundedTaskDetails,
 } from "./async-bash-ui.ts";
-import { NAMED_CHAT_OPENED_EVENT, NamedChatOpenedSchema, type DailyTime } from "./config.ts";
+import {
+  FILE_WRITTEN_EVENT,
+  NAMED_CHAT_OPENED_EVENT,
+  NamedChatOpenedSchema,
+  type DailyTime,
+} from "./config.ts";
 import { watchSchedules } from "./schedule-watch.ts";
 import { describeCommand, fit, shortDuration } from "./visuals.ts";
 import {
@@ -457,6 +462,9 @@ export default function ypiAsyncBash(pi: ExtensionAPI): void {
     onNotification: enqueueNotification,
     onTasksChanged: () => {
       uiSync.run?.();
+    },
+    onFileWritten: (path) => {
+      pi.events.emit(FILE_WRITTEN_EVENT, { path });
     },
     onTaskOutput: (taskId) => {
       for (const listener of outputListeners) {

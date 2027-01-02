@@ -36,6 +36,13 @@ export interface DailyTime {
   readonly minute: number;
 }
 
+const SecretFilterSchema = z.object({
+  command: z.string().min(1),
+  watch: z.array(z.string().min(1)).default([]),
+});
+
+export type SecretFilterConfig = z.infer<typeof SecretFilterSchema>;
+
 const OptChatConfigSchema = z.object({
   enabled: z.boolean().default(true),
   memoryHome: z.string().min(1).optional(),
@@ -103,6 +110,7 @@ export interface ResolvedOptChatConfig {
 
 export const CHAT_BINDING = "optchat.profile";
 export const NAMED_CHAT_OPENED_EVENT = "ypi:named-chat-opened";
+export const FILE_WRITTEN_EVENT = "ypi:file-written";
 
 export const NamedChatOpenedSchema = z.object({
   dir: z.string(),
@@ -255,6 +263,19 @@ export function loadOptChatConfig(
     dream: resolveDreamConfig(parsed.dream, env),
     watchDigestTime: parsed.watchDigestTime,
   };
+}
+
+export function loadSecretFilterConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): SecretFilterConfig | undefined {
+  const agentDir = resolveAgentDir(env);
+  const configPath = join(agentDir, "optchat.json");
+  if (!existsSync(configPath)) return undefined;
+  const { secretFilter } = z
+    .object({ secretFilter: SecretFilterSchema.optional() })
+    .parse(JSON.parse(readFileSync(configPath, "utf8")));
+  if (secretFilter === undefined) return undefined;
+  return { ...secretFilter, watch: secretFilter.watch.map((path) => expandPath(path, agentDir)) };
 }
 
 export function resolveMemoryHome(env: NodeJS.ProcessEnv = process.env): string {

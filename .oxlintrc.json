@@ -89,6 +89,7 @@
     {
       "files": [
         "src/generation-timeout.ts",
+        "src/secret-filter.ts",
         "src/async-bash.ts",
         "src/optchat.ts",
         "src/tui.ts",

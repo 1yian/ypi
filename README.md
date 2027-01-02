@@ -195,6 +195,26 @@ Every night, ypi dreams about the `main` chat: it reviews the messages since the
 
 It uses the chat's model, so it can read the chat's cache, at `low` thinking. `dream.model` with `dream.provider`, and `dream.thinking`, in `optchat.json` override them, and `dream.enabled: false` or `YPI_DREAM=0` turns dreams off. `ypi dream --status` and `--log` show what the last one did and what it cost.
 
+## Secret filter
+
+ypi can hide your password manager's secrets before they reach the model or are saved. It is off until `optchat.json` in the agent directory says where to get them:
+
+```json
+{
+  "secretFilter": {
+    "command": ["my-vault-secrets"],
+    "watch": ["~/.config/vault/data.json"]
+  }
+}
+```
+
+- `command` prints a JSON array of `{ "label", "value" }`. ypi keeps the result in memory only, and runs it again when a `watch` file changes.
+- A match becomes `[label]` in messages, tool output, chat history, memory, and task logs. JSON, URL, HTML, and base64 forms are matched too.
+- Commands still run with the real value, so `login "$(vault get password Bank)"` works while printing the value does not show it.
+- Values that are short, only digits, or plain words are skipped, because hiding them would mangle normal text. `ypi secrets weak` lists those items by label.
+- If the secrets cannot be read, the chat keeps working and says so.
+- `ypi secrets scan <path>...` counts matches in existing files, and `ypi secrets mask <path>...` replaces them in place at the same length.
+
 ## Reading a chat from scripts
 
 `ypi recall` reads a chat's memory from any script or worker, including while that chat is open. It never takes the chat's lock or writes to its memory.

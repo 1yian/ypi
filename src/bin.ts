@@ -7,6 +7,7 @@ import { runNotifyCli } from "./inbox.ts";
 import { buildPiLaunchPlan, formatYpiHelp, type LaunchPlan } from "./launch.ts";
 import { runRecallCli } from "./recall.ts";
 import { runScheduleCli } from "./schedule-cli.ts";
+import { runSecretsCli } from "./secrets-cli.ts";
 
 const argv = process.argv.slice(2);
 
@@ -25,6 +26,10 @@ if (argv[0] === "recall") {
 
 if (argv[0] === "schedule") {
   process.exit(await runScheduleCli(argv.slice(1)));
+}
+
+if (argv[0] === "secrets") {
+  process.exit(await runSecretsCli(argv.slice(1)));
 }
 
 if (argv[0] === "spawn") {

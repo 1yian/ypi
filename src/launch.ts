@@ -60,6 +60,7 @@ const BUNDLED_PACKAGES: readonly BundledExtension[] = [
 ];
 
 const CORE_EXTENSIONS: readonly string[] = [
+  "src/secret-filter.ts",
   "src/generation-timeout.ts",
   "src/async-bash.ts",
   "src/optchat.ts",
@@ -206,6 +207,7 @@ export function formatYpiHelp(): string {
     '  ypi spawn --fork-from main "Implement this."  Run a copy of a chat on a short task',
     '  ypi notify [--from <name>] "message"   Leave a message for the main chat',
     "  ypi schedule [add | list | remove]  Wake the main chat at a set time, surviving reboots",
+    "  ypi secrets [scan | mask | weak]  Find or hide known secrets in files",
     "  ypi recall [view | zoom <id> [n] | date <id>]  Read a chat's memory, changing nothing",
     "",
     "ypi options:",
