@@ -17,15 +17,18 @@ const SECRETS_HELP = [
   'The secrets come from "secretFilter" in optchat.json.',
 ].join("\n");
 
-function* filesUnder(path: string): Generator<string> {
-  const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (stat?.isFile() === true) yield path;
-  if (stat?.isDirectory() !== true) return;
-  for (const name of readdirSync(path)) yield* filesUnder(join(path, name));
-}
+type Failed = (path: string, error: unknown) => void;
 
-function* filesUnderAll(paths: readonly string[]): Generator<string> {
-  for (const path of paths) yield* filesUnder(resolve(path));
+function* filesUnder(path: string, failed: Failed): Generator<string> {
+  let names: string[] = [];
+  try {
+    const stat = lstatSync(path);
+    if (stat.isFile()) yield path;
+    if (stat.isDirectory()) names = readdirSync(path);
+  } catch (error) {
+    failed(path, error);
+  }
+  for (const name of names) yield* filesUnder(join(path, name), failed);
 }
 
 function countLine(path: string, found: ReadonlyMap<string, number>): string {
@@ -53,13 +56,18 @@ export async function runSecretsCli(argv: readonly string[]): Promise<number> {
   }
   const matcher = new SecretMatcher(secrets);
   let unread = 0;
-  for (const path of filesUnderAll(paths)) {
-    try {
-      const found = matcher.scanFile(path, { mask: verb === "mask" });
-      if (found.size > 0) process.stdout.write(countLine(path, found));
-    } catch (error) {
-      unread += 1;
-      process.stderr.write(`${path}: ${error instanceof Error ? error.message : String(error)}\n`);
+  const failed: Failed = (path, error) => {
+    unread += 1;
+    process.stderr.write(`${path}: ${error instanceof Error ? error.message : String(error)}\n`);
+  };
+  for (const root of paths) {
+    for (const path of filesUnder(resolve(root), failed)) {
+      try {
+        const found = matcher.scanFile(path, { mask: verb === "mask" });
+        if (found.size > 0) process.stdout.write(countLine(path, found));
+      } catch (error) {
+        failed(path, error);
+      }
     }
   }
   return unread === 0 ? 0 : 1;

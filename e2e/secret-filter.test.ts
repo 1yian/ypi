@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -231,4 +232,12 @@ void test("masking finds a secret that crosses a read boundary in a large file",
   assert.equal(statSync(big).size, size);
   assert.equal(readFileSync(big, "utf8").includes(PASSWORD), false);
   assert.ok(existsSync(big));
+
+  appendFileSync(big, PASSWORD);
+  const locked = join(lab.dir, "a-locked");
+  mkdirSync(locked, { mode: 0 });
+  const partial = await lab.ypi("secrets", "scan", locked, big);
+  chmodSync(locked, 0o700);
+  assert.match(partial.stderr, /a-locked: EACCES/u);
+  assert.match(partial.stdout, /big\.log\tVault: Item 1 x1/u);
 });
